@@ -1,4 +1,5 @@
 import {
+  LineCapStyle,
   PDFArray,
   PDFDocument,
   PDFName,
@@ -11,6 +12,7 @@ import {
   rgb,
 } from 'pdf-lib';
 import { HOLGURA_FOOTNOTE_TEXT } from '../config/constants';
+import { getModuleHeaderDimensions } from './geometryAndMetrics';
 
 interface PhaseConfigEntry {
   label: string;
@@ -102,12 +104,12 @@ function hexToRgbColor(hex: string, fallback = { r: 0.06, g: 0.09, b: 0.16 }) {
   return rgb(fallback.r, fallback.g, fallback.b);
 }
 
-function parsePdfDashArray(dashStr?: string, scale = 0.55): number[] | undefined {
+function parsePdfDashArray(dashStr?: string, scale = 0.55, minDash = 1.2): number[] | undefined {
   if (!dashStr || dashStr === 'none') return undefined;
   const nums = dashStr
     .trim()
     .split(/[\s,]+/)
-    .map((n) => Math.max(1.2, Number(n) * scale))
+    .map((n) => Math.max(minDash, Number(n) * scale))
     .filter((n) => Number.isFinite(n) && n > 0);
   return nums.length > 0 ? nums : undefined;
 }
@@ -232,6 +234,31 @@ async function svgElementToPngBytes(
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+function parseSvgTranslate(transformStr: string | null): { x: number; y: number } {
+  if (!transformStr) return { x: 0, y: 0 };
+  const m = /translate\(\s*([+-]?\d*\.?\d+(?:e[+-]?\d+)?)\s*(?:,|\s)\s*([+-]?\d*\.?\d+(?:e[+-]?\d+)?)\s*\)/i.exec(
+    transformStr
+  );
+  if (!m) return { x: 0, y: 0 };
+  return { x: Number(m[1]) || 0, y: Number(m[2]) || 0 };
+}
+
+function buildIsolatedSvgElement(
+  innerNodesHtml: string,
+  viewBoxMinX: number,
+  viewBoxMinY: number,
+  viewBoxW: number,
+  viewBoxH: number,
+  pixelW: number,
+  pixelH: number
+): SVGSVGElement {
+  const doc = new DOMParser().parseFromString(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBoxMinX} ${viewBoxMinY} ${viewBoxW} ${viewBoxH}" width="${pixelW}" height="${pixelH}" font-family="Segoe UI, Arial, Helvetica, sans-serif">${innerNodesHtml}</svg>`,
+    'image/svg+xml'
+  );
+  return doc.documentElement as unknown as SVGSVGElement;
 }
 
 function prepareNormalizedSvgClone(
@@ -359,6 +386,18 @@ export async function buildPdfWithLayersBytes(
     minY = Math.min(...activeBounds.map((b: any) => b.boxY - 90)) - 20;
     maxX = Math.max(...activeBounds.map((b: any) => b.boxX + b.totalW)) + 60;
     maxY = Math.max(...activeBounds.map((b: any) => b.boxY + b.totalH)) + 60;
+
+    (modules || []).forEach((mod: any) => {
+      const b = moduleBoundsMap?.[mod.id];
+      if (!b || !b.hasCages) return;
+      const { width: hw, height: hh } = getModuleHeaderDimensions(mod);
+      const hx = b.boxX + (Number(mod.headerOffsetX) || 0);
+      const hy = b.boxY - (hh + 10) + (Number(mod.headerOffsetY) || 0);
+      minX = Math.min(minX, hx - 20);
+      minY = Math.min(minY, hy - 20);
+      maxX = Math.max(maxX, hx + hw + 20);
+      maxY = Math.max(maxY, hy + hh + 20);
+    });
   }
 
   if (annotations.length > 0) {
@@ -387,21 +426,7 @@ export async function buildPdfWithLayersBytes(
   const exportWidth = Math.max(800, Math.round(maxX - minX));
   const exportHeight = Math.max(380, Math.round(maxY - minY));
 
-  const renderCanvasW = 2200;
-  const renderCanvasH = Math.max(400, Math.round((renderCanvasW * exportHeight) / exportWidth));
-
-  // 2. Preparar capas individuales del dibujo SVG (sin alterar tablas resumen)
-  interface LayerRenderTask {
-    id: string;
-    name: string;
-    group: 'base' | 'equipment' | 'conduits' | 'extras';
-    subGroup?: string;
-    parentId?: string;
-    requiresLabelLayer?: boolean;
-    svgNode: SVGSVGElement;
-  }
-
-  const layerTasks: LayerRenderTask[] = [];
+  // 2. Extraer datos vectoriales y sprites compactos por capa desde el SVG
   const masterClone = prepareNormalizedSvgClone(
     svgElement,
     minX,
@@ -410,50 +435,137 @@ export async function buildPdfWithLayersBytes(
     exportHeight
   );
 
-  // Capa Base: Módulos, pasillos y jaulas
-  const baseClone = masterClone.cloneNode(true) as SVGSVGElement;
-  baseClone
-    .querySelectorAll(
-      '[data-pdf-layer="object"], [data-pdf-layer="conduit"], [data-pdf-layer="trunk"], [data-pdf-layer="annotation"]'
-    )
-    .forEach((el) => el.remove());
-  layerTasks.push({
-    id: 'base',
-    name: 'Plano Base (Módulos y Jaulas)',
-    group: 'base',
-    svgNode: baseClone,
+  const ICON_HALF_SVG = 56;
+  const ICON_SPRITE_PX = 144;
+
+  interface EquipmentItemRender {
+    x: number;
+    y: number;
+    spriteKey: string;
+    labelText: string | null;
+    labelStroke: string;
+  }
+
+  interface EquipmentLayerSpec {
+    id: string;
+    name: string;
+    subGroup?: string;
+    items: EquipmentItemRender[];
+    hasLabels: boolean;
+  }
+
+  interface ConduitItemRender {
+    points: { x: number; y: number }[];
+    labelPt: { x: number; y: number };
+    labelText: string | null;
+  }
+
+  interface ConduitLayerSpec {
+    id: string;
+    name: string;
+    phaseKey: string;
+    color: string;
+    dashArray?: string;
+    items: ConduitItemRender[];
+    hasLabels: boolean;
+  }
+
+  interface AnnotationItemRender {
+    x: number;
+    y: number;
+    halfSpan: number;
+    spriteKey: string;
+  }
+
+  const objectsById = new Map<string, any>();
+  (objects || []).forEach((o: any) => {
+    if (o?.id) objectsById.set(o.id, o);
   });
 
-  // Capas de Equipos por tipo presente en el plano
+  const conduitsById = new Map<string, any>();
+  (conduits || []).forEach((c: any) => {
+    if (c?.id) conduitsById.set(c.id, c);
+  });
+
+  const uniqueSpriteSvgs = new Map<string, { svgNode: SVGSVGElement; pxW: number; pxH: number }>();
+
+  const objectEls = Array.from(masterClone.querySelectorAll('[data-pdf-layer="object"]'));
   const presentObjTypes = Array.from(
-    new Set(
-      Array.from(masterClone.querySelectorAll('[data-pdf-layer="object"]'))
-        .map((el) => el.getAttribute('data-obj-type') || '')
-        .filter(Boolean)
-    )
+    new Set(objectEls.map((el) => el.getAttribute('data-obj-type') || '').filter(Boolean))
   );
 
+  const equipmentLayers: EquipmentLayerSpec[] = [];
   let hasAnyLabels = masterClone.querySelectorAll('[data-pdf-label="true"]').length > 0;
+
+  const extractEquipmentRender = (el: Element): EquipmentItemRender => {
+    const objId = el.getAttribute('data-obj-id') || '';
+    const objData = objId ? objectsById.get(objId) : null;
+    const parsedPos = parseSvgTranslate(el.getAttribute('transform'));
+    const x = objData ? Number(objData.x) || 0 : parsedPos.x;
+    const y = objData ? Number(objData.y) || 0 : parsedPos.y;
+
+    const lblEl = el.querySelector('[data-pdf-label="true"]');
+    let labelText: string | null = null;
+    let labelStroke = '#0284c7';
+    if (lblEl) {
+      hasAnyLabels = true;
+      labelText = (lblEl.querySelector('text')?.textContent || objData?.tag || '').trim() || null;
+      labelStroke =
+        lblEl.querySelector('rect')?.getAttribute('stroke') ||
+        objData?.customColor ||
+        phaseConfigs?.[objData?.phase]?.color ||
+        '#0284c7';
+    }
+
+    const iconClone = el.cloneNode(true) as Element;
+    iconClone.querySelectorAll('[data-pdf-label="true"]').forEach((n) => n.remove());
+    // Quitar anillo de selección si el equipo estaba seleccionado al exportar
+    const firstChild = iconClone.firstElementChild;
+    if (
+      firstChild &&
+      firstChild.tagName.toLowerCase() === 'circle' &&
+      firstChild.getAttribute('r') === '24' &&
+      firstChild.getAttribute('stroke-dasharray') === '4 3'
+    ) {
+      firstChild.remove();
+    }
+
+    const spriteKey = `sym::${iconClone.innerHTML}`;
+    if (!uniqueSpriteSvgs.has(spriteKey)) {
+      uniqueSpriteSvgs.set(spriteKey, {
+        svgNode: buildIsolatedSvgElement(
+          iconClone.innerHTML,
+          -ICON_HALF_SVG,
+          -ICON_HALF_SVG,
+          ICON_HALF_SVG * 2,
+          ICON_HALF_SVG * 2,
+          ICON_SPRITE_PX,
+          ICON_SPRITE_PX
+        ),
+        pxW: ICON_SPRITE_PX,
+        pxH: ICON_SPRITE_PX,
+      });
+    }
+
+    return { x, y, spriteKey, labelText, labelStroke };
+  };
+
+  const normalizeBrand = (el: Element) =>
+    String(el.getAttribute('data-obj-brand') || '')
+      .trim()
+      .replace(/\s+/g, ' ') || 'Sin Marca';
 
   presentObjTypes.forEach((objType) => {
     const labelName = typeGenericLabels[objType] || objType;
 
     if (objType === 'proyector_led') {
-      const normalizeBrand = (el: Element) =>
-        String(el.getAttribute('data-obj-brand') || '')
-          .trim()
-          .replace(/\s+/g, ' ') || 'Sin Marca';
-
+      const projEls = objectEls.filter((el) => el.getAttribute('data-obj-type') === 'proyector_led');
       const brandDisplayMap = new Map<string, string>();
-      masterClone
-        .querySelectorAll('[data-pdf-layer="object"][data-obj-type="proyector_led"]')
-        .forEach((el) => {
-          const display = normalizeBrand(el);
-          const key = display.toLowerCase();
-          if (!brandDisplayMap.has(key)) {
-            brandDisplayMap.set(key, display);
-          }
-        });
+      projEls.forEach((el) => {
+        const display = normalizeBrand(el);
+        const key = display.toLowerCase();
+        if (!brandDisplayMap.has(key)) brandDisplayMap.set(key, display);
+      });
 
       const sortedBrands = Array.from(brandDisplayMap.entries()).sort((a, b) => {
         if (a[0] === 'sin marca') return 1;
@@ -462,249 +574,152 @@ export async function buildPdfWithLayersBytes(
       });
 
       sortedBrands.forEach(([brandKey, brandDisplay], bIdx) => {
-        const layerId = `obj_proyector_led_brand_${bIdx}`;
-        const layerDisplayName = `${labelName} - ${brandDisplay}`;
-
-        const symClone = masterClone.cloneNode(true) as SVGSVGElement;
-        const viewport = symClone.querySelector('#plan-viewport');
-        if (viewport) {
-          Array.from(viewport.children).forEach((child) => {
-            const layerAttr = child.getAttribute('data-pdf-layer');
-            const typeAttr = child.getAttribute('data-obj-type');
-            if (
-              layerAttr !== 'object' ||
-              typeAttr !== 'proyector_led' ||
-              normalizeBrand(child).toLowerCase() !== brandKey
-            ) {
-              child.remove();
-            }
-          });
-        }
-        symClone.querySelectorAll('[data-pdf-label="true"]').forEach((lbl) => lbl.remove());
-
-        layerTasks.push({
-          id: layerId,
-          name: layerDisplayName,
-          group: 'equipment',
+        const matching = projEls.filter((el) => normalizeBrand(el).toLowerCase() === brandKey);
+        const items = matching.map(extractEquipmentRender);
+        equipmentLayers.push({
+          id: `obj_proyector_led_brand_${bIdx}`,
+          name: `${labelName} - ${brandDisplay}`,
           subGroup: 'proyector_led',
-          svgNode: symClone,
+          items,
+          hasLabels: items.some((it) => Boolean(it.labelText)),
         });
-
-        const hasLabelsForBrand = Array.from(
-          masterClone.querySelectorAll(
-            '[data-pdf-layer="object"][data-obj-type="proyector_led"]'
-          )
-        ).some(
-          (el) =>
-            normalizeBrand(el).toLowerCase() === brandKey &&
-            el.querySelectorAll('[data-pdf-label="true"]').length > 0
-        );
-
-        if (hasLabelsForBrand) {
-          hasAnyLabels = true;
-          const lblClone = masterClone.cloneNode(true) as SVGSVGElement;
-          const lblViewport = lblClone.querySelector('#plan-viewport');
-          if (lblViewport) {
-            Array.from(lblViewport.children).forEach((child) => {
-              const layerAttr = child.getAttribute('data-pdf-layer');
-              const typeAttr = child.getAttribute('data-obj-type');
-              if (
-                layerAttr !== 'object' ||
-                typeAttr !== 'proyector_led' ||
-                normalizeBrand(child).toLowerCase() !== brandKey
-              ) {
-                child.remove();
-              } else {
-                child.setAttribute('visibility', 'hidden');
-                child.querySelectorAll('[data-pdf-label="true"]').forEach((lbl) => {
-                  lbl.setAttribute('visibility', 'visible');
-                });
-              }
-            });
-          }
-          layerTasks.push({
-            id: `${layerId}_labels`,
-            name: layerDisplayName,
-            group: 'equipment',
-            subGroup: 'proyector_led',
-            parentId: layerId,
-            requiresLabelLayer: true,
-            svgNode: lblClone,
-          });
-        }
       });
       return;
     }
 
-    const layerId = `obj_${objType}`;
-
-    // Símbolos sin etiquetas
-    const symClone = masterClone.cloneNode(true) as SVGSVGElement;
-    const viewport = symClone.querySelector('#plan-viewport');
-    if (viewport) {
-      Array.from(viewport.children).forEach((child) => {
-        const layerAttr = child.getAttribute('data-pdf-layer');
-        const typeAttr = child.getAttribute('data-obj-type');
-        if (layerAttr !== 'object' || typeAttr !== objType) {
-          child.remove();
-        }
-      });
-    }
-    symClone.querySelectorAll('[data-pdf-label="true"]').forEach((lbl) => lbl.remove());
-
-    layerTasks.push({
-      id: layerId,
+    const matching = objectEls.filter((el) => el.getAttribute('data-obj-type') === objType);
+    const items = matching.map(extractEquipmentRender);
+    equipmentLayers.push({
+      id: `obj_${objType}`,
       name: labelName,
-      group: 'equipment',
-      svgNode: symClone,
+      items,
+      hasLabels: items.some((it) => Boolean(it.labelText)),
     });
-
-    // Etiquetas de este tipo de equipo (anidadas bajo el tipo y bajo "Etiquetas en Plano")
-    const hasLabelsForType =
-      masterClone.querySelectorAll(
-        `[data-pdf-layer="object"][data-obj-type="${objType}"] [data-pdf-label="true"]`
-      ).length > 0;
-    if (hasLabelsForType) {
-      hasAnyLabels = true;
-      const lblClone = masterClone.cloneNode(true) as SVGSVGElement;
-      const lblViewport = lblClone.querySelector('#plan-viewport');
-      if (lblViewport) {
-        Array.from(lblViewport.children).forEach((child) => {
-          const layerAttr = child.getAttribute('data-pdf-layer');
-          const typeAttr = child.getAttribute('data-obj-type');
-          if (layerAttr !== 'object' || typeAttr !== objType) {
-            child.remove();
-          } else {
-            child.setAttribute('visibility', 'hidden');
-            child.querySelectorAll('[data-pdf-label="true"]').forEach((lbl) => {
-              lbl.setAttribute('visibility', 'visible');
-            });
-          }
-        });
-      }
-      layerTasks.push({
-        id: `${layerId}_labels`,
-        name: labelName,
-        group: 'equipment',
-        parentId: layerId,
-        requiresLabelLayer: true,
-        svgNode: lblClone,
-      });
-    }
   });
 
-  // Capas de Cableados / Canalizaciones por fase presente en el plano
-  const presentPhases = Object.keys(conduitPhaseConfig).filter((pKey) => {
-    const conduitsInClone = Array.from(masterClone.querySelectorAll('[data-pdf-layer="conduit"]'));
-    return conduitsInClone.some((el) => {
+  // Capas vectoriales de Canalizaciones por fase presente en el plano
+  const conduitEls = Array.from(masterClone.querySelectorAll('[data-pdf-layer="conduit"]'));
+  const conduitLayers: ConduitLayerSpec[] = [];
+
+  Object.keys(conduitPhaseConfig).forEach((pKey) => {
+    const matchingEls = conduitEls.filter((el) => {
       const raw = el.getAttribute('data-conduit-phase') || 'fase_r';
       const normalized = conduitPhaseConfig[raw] ? raw : 'fase_r';
       return normalized === pKey;
     });
-  });
+    if (matchingEls.length === 0) return;
 
-  presentPhases.forEach((pKey) => {
-    const pLabel = conduitPhaseConfig[pKey]?.label || pKey;
-    const layerId = `conduit_${pKey}`;
+    const pCfg = conduitPhaseConfig[pKey] || { label: pKey, color: '#dc2626', short: pKey };
+    const items: ConduitItemRender[] = [];
 
-    const condClone = masterClone.cloneNode(true) as SVGSVGElement;
-    const condViewport = condClone.querySelector('#plan-viewport');
-    if (condViewport) {
-      Array.from(condViewport.children).forEach((child) => {
-        const layerAttr = child.getAttribute('data-pdf-layer');
-        const raw = child.getAttribute('data-conduit-phase') || 'fase_r';
-        const normalized = conduitPhaseConfig[raw] ? raw : 'fase_r';
-        if (layerAttr !== 'conduit' || normalized !== pKey) {
-          child.remove();
-        }
-      });
-    }
-    condClone.querySelectorAll('[data-pdf-label="true"]').forEach((lbl) => lbl.remove());
+    matchingEls.forEach((el) => {
+      const cid = el.getAttribute('data-conduit-id') || '';
+      const cData = cid ? conduitsById.get(cid) : null;
+      let pts: { x: number; y: number }[] = Array.isArray(cData?.points)
+        ? cData.points.map((pt: any) => ({ x: Number(pt.x) || 0, y: Number(pt.y) || 0 }))
+        : [];
 
-    layerTasks.push({
-      id: layerId,
-      name: pLabel,
-      group: 'conduits',
-      svgNode: condClone,
-    });
-
-    const hasConduitLabels = Array.from(
-      masterClone.querySelectorAll('[data-pdf-layer="conduit"]')
-    ).some((el) => {
-      const raw = el.getAttribute('data-conduit-phase') || 'fase_r';
-      const normalized = conduitPhaseConfig[raw] ? raw : 'fase_r';
-      return normalized === pKey && el.querySelectorAll('[data-pdf-label="true"]').length > 0;
-    });
-
-    if (hasConduitLabels) {
-      hasAnyLabels = true;
-      const condLblClone = masterClone.cloneNode(true) as SVGSVGElement;
-      const condLblViewport = condLblClone.querySelector('#plan-viewport');
-      if (condLblViewport) {
-        Array.from(condLblViewport.children).forEach((child) => {
-          const layerAttr = child.getAttribute('data-pdf-layer');
-          const raw = child.getAttribute('data-conduit-phase') || 'fase_r';
-          const normalized = conduitPhaseConfig[raw] ? raw : 'fase_r';
-          if (layerAttr !== 'conduit' || normalized !== pKey) {
-            child.remove();
-          } else {
-            child.setAttribute('visibility', 'hidden');
-            child.querySelectorAll('[data-pdf-label="true"]').forEach((lbl) => {
-              lbl.setAttribute('visibility', 'visible');
-            });
-          }
-        });
+      if (pts.length < 2) {
+        const poly = el.querySelector('polyline[points]');
+        const ptsAttr = poly?.getAttribute('points') || '';
+        pts = ptsAttr
+          .trim()
+          .split(/\s+/)
+          .map((pair) => {
+            const [px, py] = pair.split(',').map(Number);
+            return { x: px || 0, y: py || 0 };
+          })
+          .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
       }
-      layerTasks.push({
-        id: `${layerId}_labels`,
-        name: pLabel,
-        group: 'conduits',
-        parentId: layerId,
-        requiresLabelLayer: true,
-        svgNode: condLblClone,
+      if (pts.length < 2) return;
+
+      let labelPt = pts[0];
+      let maxSegLen = -1;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const d = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+        if (d > maxSegLen) {
+          maxSegLen = d;
+          labelPt = {
+            x: (pts[i].x + pts[i + 1].x) / 2,
+            y: (pts[i].y + pts[i + 1].y) / 2,
+          };
+        }
+      }
+
+      const lblEl = el.querySelector('[data-pdf-label="true"]');
+      let labelText: string | null = null;
+      if (lblEl) {
+        hasAnyLabels = true;
+        labelText = (lblEl.querySelector('text')?.textContent || '').trim() || null;
+      }
+
+      items.push({ points: pts, labelPt, labelText });
+    });
+
+    if (items.length > 0) {
+      conduitLayers.push({
+        id: `conduit_${pKey}`,
+        name: pCfg.label || pKey,
+        phaseKey: pKey,
+        color: pCfg.color || '#dc2626',
+        dashArray: pCfg.dashArray,
+        items,
+        hasLabels: items.some((it) => Boolean(it.labelText)),
       });
     }
   });
 
-  // Capa Troncal Submarina
-  if (masterClone.querySelectorAll('[data-pdf-layer="trunk"]').length > 0) {
-    const trunkClone = masterClone.cloneNode(true) as SVGSVGElement;
-    const tv = trunkClone.querySelector('#plan-viewport');
-    if (tv) {
-      Array.from(tv.children).forEach((child) => {
-        if (child.getAttribute('data-pdf-layer') !== 'trunk') child.remove();
+  // Troncal Submarina (vectorial)
+  const trunkEl = masterClone.querySelector('[data-pdf-layer="trunk"]');
+  const trunkLineEl = trunkEl?.querySelector('line');
+  const hasTrunk = Boolean(trunkLineEl);
+  const trunkSpec = hasTrunk
+    ? {
+        x1: Number(trunkLineEl!.getAttribute('x1')) || 0,
+        y1: Number(trunkLineEl!.getAttribute('y1')) || 0,
+        x2: Number(trunkLineEl!.getAttribute('x2')) || 0,
+        y2: Number(trunkLineEl!.getAttribute('y2')) || 0,
+        labelText: (trunkEl?.querySelector('text')?.textContent || '').trim() || null,
+        labelPos: parseSvgTranslate(trunkEl?.querySelector('g[transform]')?.getAttribute('transform') || null),
+      }
+    : null;
+
+  // Anotaciones (sprites recortados exactamente al tamaño de cada figura/texto)
+  const annEls = Array.from(masterClone.querySelectorAll('[data-pdf-layer="annotation"]'));
+  const annotationItems: AnnotationItemRender[] = [];
+  annEls.forEach((el, idx) => {
+    const annData = annotations?.[idx];
+    const parsedPos = parseSvgTranslate(el.getAttribute('transform'));
+    const x = annData ? Number(annData.x) || parsedPos.x : parsedPos.x;
+    const y = annData ? Number(annData.y) || parsedPos.y : parsedPos.y;
+    const w = Math.max(40, Number(annData?.width) || 140);
+    const h = Math.max(30, Number(annData?.height) || 70);
+    const halfSpan = Math.max(64, Math.ceil(Math.hypot(w, h) / 2 + 24));
+    const pxSize = Math.min(420, Math.max(120, Math.round(halfSpan * 2 * 1.5)));
+    const spriteKey = `ann::${halfSpan}::${el.innerHTML}`;
+    if (!uniqueSpriteSvgs.has(spriteKey)) {
+      uniqueSpriteSvgs.set(spriteKey, {
+        svgNode: buildIsolatedSvgElement(
+          el.innerHTML,
+          -halfSpan,
+          -halfSpan,
+          halfSpan * 2,
+          halfSpan * 2,
+          pxSize,
+          pxSize
+        ),
+        pxW: pxSize,
+        pxH: pxSize,
       });
     }
-    layerTasks.push({
-      id: 'trunk',
-      name: 'Troncal Submarina',
-      group: 'extras',
-      svgNode: trunkClone,
-    });
-  }
+    annotationItems.push({ x, y, halfSpan, spriteKey });
+  });
 
-  // Capa Textos y Figuras
-  if (masterClone.querySelectorAll('[data-pdf-layer="annotation"]').length > 0) {
-    const annClone = masterClone.cloneNode(true) as SVGSVGElement;
-    const av = annClone.querySelector('#plan-viewport');
-    if (av) {
-      Array.from(av.children).forEach((child) => {
-        if (child.getAttribute('data-pdf-layer') !== 'annotation') child.remove();
-      });
-    }
-    layerTasks.push({
-      id: 'annotation',
-      name: 'Textos y Figuras',
-      group: 'extras',
-      svgNode: annClone,
-    });
-  }
-
-  // Rasterizar todas las capas en paralelo
-  const layerPngResults = await Promise.all(
-    layerTasks.map(async (task) => ({
-      task,
-      pngBytes: await svgElementToPngBytes(task.svgNode, renderCanvasW, renderCanvasH),
+  // Rasterizar únicamente los sprites únicos (iconos repetidos comparten 1 solo PNG pequeño)
+  const spritePngEntries = await Promise.all(
+    Array.from(uniqueSpriteSvgs.entries()).map(async ([key, spec]) => ({
+      key,
+      pngBytes: await svgElementToPngBytes(spec.svgNode, spec.pxW, spec.pxH),
     }))
   );
 
@@ -734,11 +749,21 @@ export async function buildPdfWithLayersBytes(
     return entry;
   };
 
-  layerTasks.forEach((task) => {
-    if (task.group !== 'base' && !task.parentId) {
-      registerOcg(task.id, task.name, task.group, task.subGroup);
-    }
+  equipmentLayers.forEach((layer) => {
+    registerOcg(layer.id, layer.name, 'equipment', layer.subGroup);
   });
+
+  conduitLayers.forEach((layer) => {
+    registerOcg(layer.id, layer.name, 'conduits');
+  });
+
+  if (trunkSpec) {
+    registerOcg('trunk', 'Troncal Submarina', 'extras');
+  }
+
+  if (annotationItems.length > 0) {
+    registerOcg('annotation', 'Textos y Figuras', 'extras');
+  }
 
   if (hasAnyLabels) {
     registerOcg('labels_master', 'Etiquetas en Plano', 'extras');
@@ -1065,69 +1090,427 @@ export async function buildPdfWithLayersBytes(
 
   const planImgX = MARGIN_X + (CONTENT_W - planImgW) / 2;
   const planImgY = planBoxY + planPad;
+  const s = planImgW / exportWidth;
+  const toPdfX = (svgX: number) => planImgX + (svgX - minX) * s;
+  const toPdfY = (svgY: number) => planImgY + planImgH - (svgY - minY) * s;
 
-  const embeddedLayerImgs = await Promise.all(
-    layerPngResults.map(async (item) => ({
-      task: item.task,
-      image: await pdfDoc.embedPng(item.pngBytes),
-    }))
+  // Embeber solo los sprites únicos (compartidos por todas las instancias idénticas)
+  const embeddedSpriteMap = new Map<string, any>();
+  await Promise.all(
+    spritePngEntries.map(async ({ key, pngBytes }) => {
+      embeddedSpriteMap.set(key, await pdfDoc.embedPng(pngBytes));
+    })
   );
 
-  for (const { task, image } of embeddedLayerImgs) {
-    // Plano base siempre visible, fuera de capas opcionales
-    if (task.group === 'base') {
-      page.drawImage(image, {
-        x: planImgX,
-        y: planImgY,
-        width: planImgW,
-        height: planImgH,
+  // 4A. PLANO BASE VECTORIAL (Módulos, pasillos y jaulas - siempre visible, 0 PNGs)
+  (modules || []).forEach((mod: any) => {
+    const bounds = moduleBoundsMap?.[mod.id];
+    if (!bounds || !bounds.hasCages) return;
+
+    const { width: headerWidth, height: headerHeight } = getModuleHeaderDimensions(mod);
+    const headerX = bounds.boxX + (Number(mod.headerOffsetX) || 0);
+    const headerY = bounds.boxY - (headerHeight + 10) + (Number(mod.headerOffsetY) || 0);
+
+    // Encabezado del módulo
+    page.drawRectangle({
+      x: toPdfX(headerX),
+      y: toPdfY(headerY + headerHeight),
+      width: headerWidth * s,
+      height: headerHeight * s,
+      color: darkMode ? hexToRgbColor('#0f172a') : rgb(1, 1, 1),
+      borderColor: hexToRgbColor('#94a3b8'),
+      borderWidth: Math.max(0.5, 1.8 * s),
+    });
+
+    const modNameTxt = toPdfText(mod.name || '');
+    const modNameSize = Math.max(4.5, 14 * s);
+    const hasSub = Boolean(mod.subtitle && String(mod.subtitle).trim());
+    page.drawText(modNameTxt, {
+      x: toPdfX(headerX + 14),
+      y: toPdfY(headerY + (hasSub ? 19 : 21)),
+      size: modNameSize,
+      font: fontBold,
+      color: darkMode ? hexToRgbColor('#f8fafc') : slateDark,
+    });
+    if (hasSub) {
+      page.drawText(toPdfText(mod.subtitle), {
+        x: toPdfX(headerX + 14),
+        y: toPdfY(headerY + 34),
+        size: Math.max(3.8, 10.5 * s),
+        font: fontRegular,
+        color: darkMode ? hexToRgbColor('#94a3b8') : hexToRgbColor('#475569'),
       });
-      continue;
     }
 
-    if (task.parentId && task.requiresLabelLayer) {
-      const parentOcg = ocgMap.get(task.parentId);
-      const labelsOcg = ocgMap.get('labels_master');
-      if (parentOcg && labelsOcg) {
-        page.pushOperators(
-          PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
-            PDFName.of('OC'),
-            PDFName.of(parentOcg.propName),
-          ]),
-          PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
-            PDFName.of('OC'),
-            PDFName.of(labelsOcg.propName),
-          ])
-        );
-        page.drawImage(image, {
-          x: planImgX,
-          y: planImgY,
-          width: planImgW,
-          height: planImgH,
-        });
-        page.pushOperators(
-          PDFOperator.of(PDFOperatorNames.EndMarkedContent),
-          PDFOperator.of(PDFOperatorNames.EndMarkedContent)
-        );
-        continue;
-      }
+    // Estructura/pasillos del módulo
+    page.drawRectangle({
+      x: toPdfX(bounds.boxX),
+      y: toPdfY(bounds.boxY + bounds.totalH),
+      width: bounds.totalW * s,
+      height: bounds.totalH * s,
+      color: darkMode ? hexToRgbColor('#334155') : hexToRgbColor('#64748b'),
+      borderColor: darkMode ? hexToRgbColor('#475569') : hexToRgbColor('#334155'),
+      borderWidth: Math.max(0.6, 2.5 * s),
+    });
+  });
+
+  // Jaulas vectoriales
+  (cages || []).forEach((cage: any) => {
+    const cSize = Number(cage.size) || 96;
+    const cx = Number(cage.x) || 0;
+    const cy = Number(cage.y) || 0;
+
+    page.drawRectangle({
+      x: toPdfX(cx),
+      y: toPdfY(cy + cSize),
+      width: cSize * s,
+      height: cSize * s,
+      color: darkMode ? hexToRgbColor('#0c4a6e') : hexToRgbColor('#bae6fd'),
+      borderColor: darkMode ? hexToRgbColor('#38bdf8') : hexToRgbColor('#0284c7'),
+      borderWidth: Math.max(0.5, 1.8 * s),
+    });
+
+    if (cage.photoperiodActive) {
+      const centerPdfX = toPdfX(cx + cSize / 2);
+      const centerPdfY = toPdfY(cy + cSize / 2);
+      page.drawCircle({
+        x: centerPdfX,
+        y: centerPdfY,
+        size: cSize * 0.42 * s,
+        color: hexToRgbColor('#f59e0b'),
+        opacity: 0.14,
+      });
+      page.drawCircle({
+        x: centerPdfX,
+        y: centerPdfY,
+        size: cSize * 0.28 * s,
+        color: hexToRgbColor('#fde047'),
+        opacity: 0.22,
+      });
+      page.drawCircle({
+        x: toPdfX(cx + cSize - 14),
+        y: toPdfY(cy + 14),
+        size: Math.max(1.2, 5 * s),
+        color: hexToRgbColor('#f59e0b'),
+        borderColor: rgb(1, 1, 1),
+        borderWidth: Math.max(0.4, 1.5 * s),
+      });
     }
 
-    const ocgEntry = ocgMap.get(task.id);
-    if (ocgEntry) {
+    const displayText =
+      cage.label !== undefined ? String(cage.label) : String(cage.number ?? '');
+    if (cage.showLabel !== false && displayText !== '') {
+      const safeLabel = toPdfText(displayText);
+      const fontSize = Math.max(5.0, 16 * s);
+      const tw = fontBold.widthOfTextAtSize(safeLabel, fontSize);
+      page.drawText(safeLabel, {
+        x: toPdfX(cx + cSize / 2) - tw / 2,
+        y: toPdfY(cy + cSize / 2) - fontSize * 0.34,
+        size: fontSize,
+        font: fontBold,
+        color: darkMode ? hexToRgbColor('#f0f9ff') : slateDark,
+      });
+    }
+  });
+
+  // 4B. TRONCAL SUBMARINA (Vectorial dentro de su OCG)
+  if (trunkSpec) {
+    const trunkOcg = ocgMap.get('trunk');
+    if (trunkOcg) {
       page.pushOperators(
         PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
           PDFName.of('OC'),
-          PDFName.of(ocgEntry.propName),
+          PDFName.of(trunkOcg.propName),
         ])
       );
-      page.drawImage(image, {
-        x: planImgX,
-        y: planImgY,
-        width: planImgW,
-        height: planImgH,
+      page.drawLine({
+        start: { x: toPdfX(trunkSpec.x1), y: toPdfY(trunkSpec.y1) },
+        end: { x: toPdfX(trunkSpec.x2), y: toPdfY(trunkSpec.y2) },
+        thickness: Math.max(1.0, 4 * s),
+        color: hexToRgbColor('#0284c7'),
+        dashArray: [Math.max(2, 10 * s), Math.max(1.5, 6 * s)],
       });
+      if (trunkSpec.labelText) {
+        const safeTxt = toPdfText(trunkSpec.labelText);
+        const fs = Math.max(4.5, 10.5 * s);
+        const tw = fontBold.widthOfTextAtSize(safeTxt, fs);
+        const badgeW = Math.max(148 * s, tw + 8);
+        const badgeH = Math.max(8, 22 * s);
+        const bx = toPdfX(trunkSpec.labelPos.x) - badgeW / 2;
+        const by = toPdfY(trunkSpec.labelPos.y - 2) - badgeH / 2;
+        page.drawRectangle({
+          x: bx,
+          y: by,
+          width: badgeW,
+          height: badgeH,
+          color: darkMode ? hexToRgbColor('#0f172a') : rgb(1, 1, 1),
+          borderColor: hexToRgbColor('#0284c7'),
+          borderWidth: Math.max(0.5, 1.5 * s),
+        });
+        page.drawText(safeTxt, {
+          x: bx + (badgeW - tw) / 2,
+          y: by + badgeH / 2 - fs * 0.34,
+          size: fs,
+          font: fontBold,
+          color: darkMode ? hexToRgbColor('#38bdf8') : hexToRgbColor('#0369a1'),
+        });
+      }
       page.pushOperators(PDFOperator.of(PDFOperatorNames.EndMarkedContent));
+    }
+  }
+
+  // 4C. CANALIZACIONES VECTORIALES POR FASE (Cero PNGs, respuesta instantánea)
+  for (const layer of conduitLayers) {
+    const ocgEntry = ocgMap.get(layer.id);
+    if (!ocgEntry) continue;
+
+    const strokeCol = hexToRgbColor(layer.color);
+    const dashArr = parsePdfDashArray(layer.dashArray, s, 0.8);
+    const lineThickness = Math.max(0.9, 3.5 * s);
+
+    page.pushOperators(
+      PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+        PDFName.of('OC'),
+        PDFName.of(ocgEntry.propName),
+      ])
+    );
+
+    for (const item of layer.items) {
+      const pts = item.points;
+      for (let i = 0; i < pts.length - 1; i++) {
+        page.drawLine({
+          start: { x: toPdfX(pts[i].x), y: toPdfY(pts[i].y) },
+          end: { x: toPdfX(pts[i + 1].x), y: toPdfY(pts[i + 1].y) },
+          thickness: lineThickness,
+          color: strokeCol,
+          lineCap: LineCapStyle.Round,
+          ...(dashArr ? { dashArray: dashArr } : {}),
+        });
+      }
+
+      // Nodos intermedios
+      for (let i = 1; i < pts.length - 1; i++) {
+        page.drawCircle({
+          x: toPdfX(pts[i].x),
+          y: toPdfY(pts[i].y),
+          size: Math.max(1.0, 3 * s),
+          color: strokeCol,
+          borderColor: rgb(1, 1, 1),
+          borderWidth: Math.max(0.35, 1.2 * s),
+        });
+      }
+
+      // Nodo inicio
+      const startPt = pts[0];
+      page.drawCircle({
+        x: toPdfX(startPt.x),
+        y: toPdfY(startPt.y),
+        size: Math.max(1.3, 4.2 * s),
+        color: rgb(1, 1, 1),
+        borderColor: strokeCol,
+        borderWidth: Math.max(0.5, 1.8 * s),
+      });
+      page.drawCircle({
+        x: toPdfX(startPt.x),
+        y: toPdfY(startPt.y),
+        size: Math.max(0.55, 1.7 * s),
+        color: strokeCol,
+      });
+
+      // Nodo terminal
+      const endPt = pts[pts.length - 1];
+      const ex = toPdfX(endPt.x);
+      const ey = toPdfY(endPt.y);
+      page.drawCircle({
+        x: ex,
+        y: ey,
+        size: Math.max(2.2, 8.5 * s),
+        color: strokeCol,
+        opacity: 0.16,
+      });
+      page.drawCircle({
+        x: ex,
+        y: ey,
+        size: Math.max(1.5, 5.5 * s),
+        color: rgb(1, 1, 1),
+        borderColor: strokeCol,
+        borderWidth: Math.max(0.55, 2.1 * s),
+      });
+      const crossR = Math.max(0.8, 2.4 * s);
+      const crossThick = Math.max(0.45, 1.6 * s);
+      page.drawLine({
+        start: { x: ex - crossR, y: ey },
+        end: { x: ex + crossR, y: ey },
+        thickness: crossThick,
+        color: strokeCol,
+      });
+      page.drawLine({
+        start: { x: ex, y: ey - crossR },
+        end: { x: ex, y: ey + crossR },
+        thickness: crossThick,
+        color: strokeCol,
+      });
+    }
+
+    page.pushOperators(PDFOperator.of(PDFOperatorNames.EndMarkedContent));
+  }
+
+  // 4D. ANOTACIONES (Sprites recortados)
+  if (annotationItems.length > 0) {
+    const annOcg = ocgMap.get('annotation');
+    if (annOcg) {
+      page.pushOperators(
+        PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+          PDFName.of('OC'),
+          PDFName.of(annOcg.propName),
+        ])
+      );
+      for (const annItem of annotationItems) {
+        const img = embeddedSpriteMap.get(annItem.spriteKey);
+        if (!img) continue;
+        const halfPdf = annItem.halfSpan * s;
+        page.drawImage(img, {
+          x: toPdfX(annItem.x) - halfPdf,
+          y: toPdfY(annItem.y) - halfPdf,
+          width: halfPdf * 2,
+          height: halfPdf * 2,
+        });
+      }
+      page.pushOperators(PDFOperator.of(PDFOperatorNames.EndMarkedContent));
+    }
+  }
+
+  // 4E. EQUIPOS (Sprites pequeños compartidos por tipo/marca)
+  const iconHalfPdf = ICON_HALF_SVG * s;
+  for (const layer of equipmentLayers) {
+    const ocgEntry = ocgMap.get(layer.id);
+    if (!ocgEntry) continue;
+
+    page.pushOperators(
+      PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+        PDFName.of('OC'),
+        PDFName.of(ocgEntry.propName),
+      ])
+    );
+
+    for (const item of layer.items) {
+      const img = embeddedSpriteMap.get(item.spriteKey);
+      if (!img) continue;
+      page.drawImage(img, {
+        x: toPdfX(item.x) - iconHalfPdf,
+        y: toPdfY(item.y) - iconHalfPdf,
+        width: iconHalfPdf * 2,
+        height: iconHalfPdf * 2,
+      });
+    }
+
+    page.pushOperators(PDFOperator.of(PDFOperatorNames.EndMarkedContent));
+  }
+
+  // 4F. ETIQUETAS VECTORIALES (Canalizaciones y Equipos, controladas por capa padre + Etiquetas en Plano)
+  const labelsOcg = ocgMap.get('labels_master');
+  if (labelsOcg) {
+    for (const layer of conduitLayers) {
+      if (!layer.hasLabels) continue;
+      const parentOcg = ocgMap.get(layer.id);
+      if (!parentOcg) continue;
+
+      const strokeCol = hexToRgbColor(layer.color);
+      page.pushOperators(
+        PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+          PDFName.of('OC'),
+          PDFName.of(parentOcg.propName),
+        ]),
+        PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+          PDFName.of('OC'),
+          PDFName.of(labelsOcg.propName),
+        ])
+      );
+
+      for (const item of layer.items) {
+        if (!item.labelText) continue;
+        const safeTxt = toPdfText(item.labelText);
+        const fs = Math.max(4.0, 8.2 * s);
+        const tw = fontBold.widthOfTextAtSize(safeTxt, fs);
+        const badgeW = Math.max(112 * s, tw + 6);
+        const badgeH = Math.max(7.2, 16 * s);
+        const cx = toPdfX(item.labelPt.x);
+        const cy = toPdfY(item.labelPt.y - 13);
+
+        page.drawRectangle({
+          x: cx - badgeW / 2,
+          y: cy - badgeH / 2,
+          width: badgeW,
+          height: badgeH,
+          color: darkMode ? hexToRgbColor('#0f172a') : rgb(1, 1, 1),
+          opacity: 0.94,
+          borderColor: strokeCol,
+          borderWidth: Math.max(0.45, 1.3 * s),
+        });
+        page.drawText(safeTxt, {
+          x: cx - tw / 2,
+          y: cy - fs * 0.34,
+          size: fs,
+          font: fontBold,
+          color: strokeCol,
+        });
+      }
+
+      page.pushOperators(
+        PDFOperator.of(PDFOperatorNames.EndMarkedContent),
+        PDFOperator.of(PDFOperatorNames.EndMarkedContent)
+      );
+    }
+
+    for (const layer of equipmentLayers) {
+      if (!layer.hasLabels) continue;
+      const parentOcg = ocgMap.get(layer.id);
+      if (!parentOcg) continue;
+
+      page.pushOperators(
+        PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+          PDFName.of('OC'),
+          PDFName.of(parentOcg.propName),
+        ]),
+        PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+          PDFName.of('OC'),
+          PDFName.of(labelsOcg.propName),
+        ])
+      );
+
+      for (const item of layer.items) {
+        if (!item.labelText) continue;
+        const safeTxt = toPdfText(item.labelText);
+        const fs = Math.max(4.0, 8.5 * s);
+        const tw = fontBold.widthOfTextAtSize(safeTxt, fs);
+        const badgeW = Math.max(68 * s, tw + 5);
+        const badgeH = Math.max(6.8, 15 * s);
+        const cx = toPdfX(item.x);
+        const cy = toPdfY(item.y + 25.5);
+
+        page.drawRectangle({
+          x: cx - badgeW / 2,
+          y: cy - badgeH / 2,
+          width: badgeW,
+          height: badgeH,
+          color: darkMode ? hexToRgbColor('#0f172a') : rgb(1, 1, 1),
+          opacity: 0.94,
+          borderColor: hexToRgbColor(item.labelStroke),
+          borderWidth: Math.max(0.4, 1.0 * s),
+        });
+        page.drawText(safeTxt, {
+          x: cx - tw / 2,
+          y: cy - fs * 0.34,
+          size: fs,
+          font: fontBold,
+          color: darkMode ? hexToRgbColor('#f8fafc') : slateDark,
+        });
+      }
+
+      page.pushOperators(
+        PDFOperator.of(PDFOperatorNames.EndMarkedContent),
+        PDFOperator.of(PDFOperatorNames.EndMarkedContent)
+      );
     }
   }
 

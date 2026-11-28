@@ -590,6 +590,7 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
               <g
                 key={conduit.id}
                 data-pdf-layer="conduit"
+                data-conduit-id={conduit.id}
                 data-conduit-phase={conduit.phase || 'fase_r'}
                 onClick={(e) => onConduitClick(e, conduit, false)}
                 onDoubleClick={(e) => onConduitClick(e, conduit, true)}
@@ -809,6 +810,7 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
               <g
                 key={obj.id}
                 data-pdf-layer="object"
+                data-obj-id={obj.id}
                 data-obj-type={obj.type}
                 data-obj-brand={String(obj.brand || '').trim() || 'Sin Marca'}
                 transform={`translate(${obj.x}, ${obj.y})`}
