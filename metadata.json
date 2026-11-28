@@ -1,0 +1,6 @@
+{
+  "name": "Diagrama de Instalaciones - Centro de Engorda",
+  "description": "Editor interactivo de planos e instalaciones eléctricas y de fotoperiodo para centros de engorda de salmones con sincronización en Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
