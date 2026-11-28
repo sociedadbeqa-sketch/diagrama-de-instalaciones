@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import { onAuthStateChanged, signInAnonymously, signInWithCustomToken, type User } from 'firebase/auth';
 import { collection, deleteDoc, doc, onSnapshot, setDoc } from 'firebase/firestore';
@@ -73,17 +73,32 @@ import {
   downloadCsvFile,
   generateSvgStringForExport,
 } from './utils/exportHelpers';
-import { buildPdfWithLayersBytes } from './utils/pdfLayerExporter';
 import { TopHeader } from './components/layout/TopHeader';
 import { LeftSidebar } from './components/layout/LeftSidebar';
 import { RightInspector } from './components/layout/RightInspector';
 import { PlanCanvas } from './components/canvas/PlanCanvas';
-import { AddSymbolModal } from './components/modals/AddSymbolModal';
-import { NewProjectModal } from './components/modals/NewProjectModal';
-import { CloudProjectsModal, type CloudBlueprintRecord } from './components/modals/CloudProjectsModal';
-import { PreviewSheetModal } from './components/modals/PreviewSheetModal';
-import { InventorySummaryModal } from './components/modals/InventorySummaryModal';
-import { CompanyConfigModal } from './components/modals/CompanyConfigModal';
+import type { CloudBlueprintRecord } from './components/modals/CloudProjectsModal';
+
+const AddSymbolModal = lazy(() =>
+  import('./components/modals/AddSymbolModal').then((m) => ({ default: m.AddSymbolModal }))
+);
+const NewProjectModal = lazy(() =>
+  import('./components/modals/NewProjectModal').then((m) => ({ default: m.NewProjectModal }))
+);
+const CloudProjectsModal = lazy(() =>
+  import('./components/modals/CloudProjectsModal').then((m) => ({ default: m.CloudProjectsModal }))
+);
+const PreviewSheetModal = lazy(() =>
+  import('./components/modals/PreviewSheetModal').then((m) => ({ default: m.PreviewSheetModal }))
+);
+const InventorySummaryModal = lazy(() =>
+  import('./components/modals/InventorySummaryModal').then((m) => ({
+    default: m.InventorySummaryModal,
+  }))
+);
+const CompanyConfigModal = lazy(() =>
+  import('./components/modals/CompanyConfigModal').then((m) => ({ default: m.CompanyConfigModal }))
+);
 
 interface HistorySnapshot {
   modules: ModuleConfig[];
@@ -2746,6 +2761,7 @@ export default function App() {
 
       let pdfBytes: Uint8Array;
       try {
+        const { buildPdfWithLayersBytes } = await import('./utils/pdfLayerExporter');
         pdfBytes = await buildPdfWithLayersBytes({
           svgElement: svgEl,
           darkMode,
@@ -3209,104 +3225,114 @@ export default function App() {
         </div>
       )}
 
-      {/* MODALES */}
-      {showAddSymbolModal && (
-        <AddSymbolModal
-          darkMode={darkMode}
-          batchSymbolForm={batchSymbolForm}
-          setBatchSymbolForm={setBatchSymbolForm}
-          phaseConfigs={phaseConfigs}
-          modules={modules}
-          onTypeChange={handleBatchSymbolTypeChange}
-          onSubmit={handleInsertBatchSymbols}
-          onClose={() => setShowAddSymbolModal(false)}
-        />
-      )}
+      {/* MODALES (CARGA DIFERIDA) */}
+      <Suspense
+        fallback={
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 backdrop-blur-[1px]">
+            <div className="px-4 py-2 rounded-xl bg-white text-slate-700 text-xs font-semibold shadow-lg border border-slate-200">
+              Cargando módulo...
+            </div>
+          </div>
+        }
+      >
+        {showAddSymbolModal && (
+          <AddSymbolModal
+            darkMode={darkMode}
+            batchSymbolForm={batchSymbolForm}
+            setBatchSymbolForm={setBatchSymbolForm}
+            phaseConfigs={phaseConfigs}
+            modules={modules}
+            onTypeChange={handleBatchSymbolTypeChange}
+            onSubmit={handleInsertBatchSymbols}
+            onClose={() => setShowAddSymbolModal(false)}
+          />
+        )}
 
-      {showNewProjectModal && (
-        <NewProjectModal
-          darkMode={darkMode}
-          newProjectForm={newProjectForm}
-          setNewProjectForm={setNewProjectForm}
-          onSubmit={handleCreateNewProject}
-          onClose={() => setShowNewProjectModal(false)}
-        />
-      )}
+        {showNewProjectModal && (
+          <NewProjectModal
+            darkMode={darkMode}
+            newProjectForm={newProjectForm}
+            setNewProjectForm={setNewProjectForm}
+            onSubmit={handleCreateNewProject}
+            onClose={() => setShowNewProjectModal(false)}
+          />
+        )}
 
-      {showCloudModal && (
-        <CloudProjectsModal
-          darkMode={darkMode}
-          blueprintNameInput={blueprintNameInput}
-          setBlueprintNameInput={setBlueprintNameInput}
-          onSaveNewToCloud={(slugId, title) => handleSaveToCloud(slugId, title)}
-          isSavingCloud={isSavingCloud}
-          cloudSearchQuery={cloudSearchQuery}
-          setCloudSearchQuery={setCloudSearchQuery}
-          filteredBlueprints={filteredBlueprints}
-          currentBlueprintId={currentBlueprintId}
-          onLoadFromCloud={handleLoadFromCloud}
-          onDeleteFromCloud={handleDeleteFromCloud}
-          onClose={() => setShowCloudModal(false)}
-        />
-      )}
+        {showCloudModal && (
+          <CloudProjectsModal
+            darkMode={darkMode}
+            blueprintNameInput={blueprintNameInput}
+            setBlueprintNameInput={setBlueprintNameInput}
+            onSaveNewToCloud={(slugId, title) => handleSaveToCloud(slugId, title)}
+            isSavingCloud={isSavingCloud}
+            cloudSearchQuery={cloudSearchQuery}
+            setCloudSearchQuery={setCloudSearchQuery}
+            filteredBlueprints={filteredBlueprints}
+            currentBlueprintId={currentBlueprintId}
+            onLoadFromCloud={handleLoadFromCloud}
+            onDeleteFromCloud={handleDeleteFromCloud}
+            onClose={() => setShowCloudModal(false)}
+          />
+        )}
 
-      {showPreviewModal && (
-        <PreviewSheetModal
-          companyInfo={companyInfo}
-          onChangeTechnicalNote={(val) =>
-            setCompanyInfo((prev) => ({ ...prev, technicalNote: val }))
-          }
-          mapsHref={mapsHref}
-          svgHtml={
-            generateSvgStringForExport(svgRef.current, moduleBoundsMap, annotations, true) || ''
-          }
-          cagesCount={cages.length}
-          activeCagesCount={metrics.activeCages}
-          objectsCount={objects.length}
-          totalPowerKw={metrics.totalPowerKw}
-          totalCableMeters={totalCableMeters}
-          conduitsCount={conduits.length}
-          cableSummaryByPhase={cableSummaryByPhase}
-          onExportPNG={handleExportPNG}
-          onExportPDF={handleExportPDF}
-          onClose={() => setShowPreviewModal(false)}
-        />
-      )}
+        {showPreviewModal && (
+          <PreviewSheetModal
+            companyInfo={companyInfo}
+            onChangeTechnicalNote={(val) =>
+              setCompanyInfo((prev) => ({ ...prev, technicalNote: val }))
+            }
+            mapsHref={mapsHref}
+            svgHtml={
+              generateSvgStringForExport(svgRef.current, moduleBoundsMap, annotations, true) || ''
+            }
+            cagesCount={cages.length}
+            activeCagesCount={metrics.activeCages}
+            objectsCount={objects.length}
+            totalPowerKw={metrics.totalPowerKw}
+            totalCableMeters={totalCableMeters}
+            conduitsCount={conduits.length}
+            cableSummaryByPhase={cableSummaryByPhase}
+            onExportPNG={handleExportPNG}
+            onExportPDF={handleExportPDF}
+            onClose={() => setShowPreviewModal(false)}
+          />
+        )}
 
-      {showInventoryModal && (
-        <InventorySummaryModal
-          darkMode={darkMode}
-          objectsCount={objects.length}
-          totalCableMeters={totalCableMeters}
-          summarizedEquipment={summarizedEquipment}
-          conduits={conduits}
-          cableSummaryByPhase={cableSummaryByPhase}
-          phaseConfigs={phaseConfigs}
-          calculateConduitMetrics={calculateConduitMetrics}
-          getConduitCurrentModuleId={getConduitCurrentModuleId}
-          technicalNote={companyInfo.technicalNote ?? ''}
-          onChangeTechnicalNote={(val) =>
-            setCompanyInfo((prev) => ({ ...prev, technicalNote: val }))
-          }
-          onExportInventorySummaryCSV={handleExportInventorySummaryCSV}
-          onExportMaintenanceCSV={handleExportMaintenanceCSV}
-          onClose={() => setShowInventoryModal(false)}
-        />
-      )}
+        {showInventoryModal && (
+          <InventorySummaryModal
+            darkMode={darkMode}
+            objectsCount={objects.length}
+            totalCableMeters={totalCableMeters}
+            summarizedEquipment={summarizedEquipment}
+            conduits={conduits}
+            cableSummaryByPhase={cableSummaryByPhase}
+            phaseConfigs={phaseConfigs}
+            calculateConduitMetrics={calculateConduitMetrics}
+            getConduitCurrentModuleId={getConduitCurrentModuleId}
+            technicalNote={companyInfo.technicalNote ?? ''}
+            onChangeTechnicalNote={(val) =>
+              setCompanyInfo((prev) => ({ ...prev, technicalNote: val }))
+            }
+            onExportInventorySummaryCSV={handleExportInventorySummaryCSV}
+            onExportMaintenanceCSV={handleExportMaintenanceCSV}
+            onClose={() => setShowInventoryModal(false)}
+          />
+        )}
 
-      {showCompanyModal && (
-        <CompanyConfigModal
-          darkMode={darkMode}
-          companyInfo={companyInfo}
-          setCompanyInfo={setCompanyInfo}
-          onSyncBlueprintName={setBlueprintNameInput}
-          onSaveAndClose={() => {
-            setShowCompanyModal(false);
-            notify('Información de proyecto y empresa actualizada', 'success');
-          }}
-          onClose={() => setShowCompanyModal(false)}
-        />
-      )}
+        {showCompanyModal && (
+          <CompanyConfigModal
+            darkMode={darkMode}
+            companyInfo={companyInfo}
+            setCompanyInfo={setCompanyInfo}
+            onSyncBlueprintName={setBlueprintNameInput}
+            onSaveAndClose={() => {
+              setShowCompanyModal(false);
+              notify('Información de proyecto y empresa actualizada', 'success');
+            }}
+            onClose={() => setShowCompanyModal(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
