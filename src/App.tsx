@@ -1,9 +1,9 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { onAuthStateChanged, signInAnonymously, signInWithCustomToken, type User } from 'firebase/auth';
 import { collection, deleteDoc, doc, onSnapshot, setDoc } from 'firebase/firestore';
 
-import { appId, auth, db } from './config/firebase';
+import { appId, auth, db, initialAuthToken } from './config/firebase';
 import {
   BASE_CAGE_METERS,
   BASE_CAGE_PX,
@@ -49,10 +49,8 @@ import type {
 } from './types/plan';
 import {
   buildCableSummaryByModule,
-  buildConductorTotalsSummary,
   buildEquipmentSummary,
   buildGoogleMapsLink,
-  buildLightsAndSocketsPowerSummary,
   calculateConduitMetrics as calcConduitMetricsCore,
   computeModuleBoundsMap,
   computeTrunkCoords,
@@ -140,7 +138,7 @@ type ClipboardState =
   | { kind: 'conduit'; data: Conduit }
   | { kind: 'annotation'; data: AnnotationItem };
 
-export default function App({ authUser }: { authUser: User }) {
+export default function App() {
   useEffect(() => {
     if (!document.getElementById('inter-font-injected')) {
       const link = document.createElement('link');
@@ -163,47 +161,11 @@ export default function App({ authUser }: { authUser: User }) {
   const [conduits, setConduits] = useState<Conduit[]>(INITIAL_CONDUITS);
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
   const [phaseConfigs, setPhaseConfigs] = useState<Record<string, PhaseConfigEntry>>(INITIAL_PHASE_CONFIG);
-  const [symbolCatalog, setSymbolCatalog] = useState<SymbolTemplate[]>(() => {
-    try {
-      const raw = localStorage.getItem('beqa_symbol_catalog_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return ensureProyectorInCatalog(parsed);
-        }
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return SYMBOL_CATALOG;
-  });
-  const [savedSymbolPresets, setSavedSymbolPresets] = useState<
-    Record<string, Partial<BatchSymbolForm>>
-  >(() => {
-    try {
-      const raw = localStorage.getItem('beqa_symbol_presets_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') return parsed;
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return {};
-  });
-  const [lastUsedSymbolType, setLastUsedSymbolType] = useState<string>(() => {
-    try {
-      return localStorage.getItem('beqa_last_symbol_type_v1') || 'luminaria';
-    } catch {
-      return 'luminaria';
-    }
-  });
+  const [symbolCatalog, setSymbolCatalog] = useState<SymbolTemplate[]>(SYMBOL_CATALOG);
   const [isEditingCatalog, setIsEditingCatalog] = useState(false);
   const [catalogForm, setCatalogForm] = useState<CatalogFormState>({
     editingIndex: null,
     label: '',
-    spec: '',
-    description: '',
     brand: '',
     icon: 'submersible',
     phase: 'fotoperiodo',
@@ -219,7 +181,6 @@ export default function App({ authUser }: { authUser: User }) {
     symbolType: 'luminaria',
     genericName: 'Luz Fotoperiodo',
     spec: 'Luz Fotoperiodo Sumergible 1000W 5000K',
-    description: '',
     phase: 'fotoperiodo',
     power: 1000,
     brand: 'Aqualed',
@@ -230,30 +191,6 @@ export default function App({ authUser }: { authUser: User }) {
     saveInPalette: false,
   });
 
-  useEffect(() => {
-    try {
-      localStorage.setItem('beqa_symbol_catalog_v1', JSON.stringify(symbolCatalog));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [symbolCatalog]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('beqa_symbol_presets_v1', JSON.stringify(savedSymbolPresets));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [savedSymbolPresets]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('beqa_last_symbol_type_v1', lastUsedSymbolType);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [lastUsedSymbolType]);
-
   const [circuitEditorMode, setCircuitEditorMode] = useState<'create' | 'edit' | null>(null);
   const [circuitForm, setCircuitForm] = useState({
     key: '',
@@ -262,12 +199,10 @@ export default function App({ authUser }: { authUser: User }) {
   });
 
   const [companyInfo, setCompanyInfo] = useState<CompanyInfo>(INITIAL_COMPANY_INFO);
-  const [trunkLabel, setTrunkLabel] = useState('Plansa Módulo a Módulo 224m');
+  const [trunkLabel, setTrunkLabel] = useState('Troncal Submarina 224m');
   const [showTrunkLabel, setShowTrunkLabel] = useState(true);
   const [selectedModuleId, setSelectedModuleId] = useState<string | null>(null);
   const [lockCages, setLockCages] = useState(true);
-  const [lockProjectors, setLockProjectors] = useState(false);
-  const [lockZoom, setLockZoom] = useState(false);
 
   const [pastHistory, setPastHistory] = useState<HistorySnapshot[]>([]);
   const [futureHistory, setFutureHistory] = useState<HistorySnapshot[]>([]);
@@ -333,7 +268,6 @@ export default function App({ authUser }: { authUser: User }) {
   const [showInventoryModal, setShowInventoryModal] = useState(false);
   const [showCompanyModal, setShowCompanyModal] = useState(false);
   const [showCloudModal, setShowCloudModal] = useState(false);
-  const [cloudModalSaveAsNew, setCloudModalSaveAsNew] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: string } | null>(null);
 
   // Firebase
@@ -356,8 +290,6 @@ export default function App({ authUser }: { authUser: User }) {
 
   // Arrastre y portapapeles
   const [draggingObjId, setDraggingObjId] = useState<string | null>(null);
-  const [draggingLeaderObjId, setDraggingLeaderObjId] = useState<string | null>(null);
-  const [linkingObjectId, setLinkingObjectId] = useState<string | null>(null);
   const [draggingCageId, setDraggingCageId] = useState<string | null>(null);
   const [draggingModuleId, setDraggingModuleId] = useState<string | null>(null);
   const [draggingAnnotationId, setDraggingAnnotationId] = useState<string | null>(null);
@@ -371,6 +303,7 @@ export default function App({ authUser }: { authUser: User }) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const signatureInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const appContainerRef = useRef<HTMLDivElement | null>(null);
 
   const notify = (message: string, type = 'info') => {
@@ -461,13 +394,7 @@ export default function App({ authUser }: { authUser: User }) {
     if (!obj) return modules[0]?.id || 'MOD-200';
     return (
       objectModuleMap.get(obj.id) ||
-      getDirectCageModuleMatch(
-        obj.leaderTarget?.x ?? obj.x,
-        obj.leaderTarget?.y ?? obj.y,
-        cages,
-        modules,
-        moduleBoundsMap
-      ).moduleId
+      getDirectCageModuleMatch(obj.x, obj.y, cages, modules, moduleBoundsMap).moduleId
     );
   };
 
@@ -548,48 +475,16 @@ export default function App({ authUser }: { authUser: User }) {
   }, [objects, filterPhase, filterStatus, filterModule, searchQuery, objectModuleMap]);
 
   const metrics = useMemo(() => {
-    const totalPower = objects.reduce(
-      (sum, o) => (o.type === 'tablero' ? sum : sum + (Number(o.power) || 0)),
-      0
-    );
-    const suppliedPower = objects.reduce(
-      (sum, o) => (o.type === 'tablero' ? sum + (Number(o.power) || 0) : sum),
-      0
-    );
+    const totalPower = objects.reduce((sum, o) => sum + (Number(o.power) || 0), 0);
     const activeCages = cages.filter((c) => c.photoperiodActive).length;
     const alertCount = objects.filter((o) => o.status !== 'operativo').length;
     return {
       totalPower,
       totalPowerKw: (totalPower / 1000).toFixed(2),
-      suppliedPower,
-      suppliedPowerKw: (suppliedPower / 1000).toFixed(2),
       activeCages,
       alertCount,
     };
   }, [objects, cages]);
-
-  const conductorTotals = useMemo(
-    () =>
-      buildConductorTotalsSummary(
-        conduits,
-        modules,
-        calculateConduitMetrics,
-        getConduitCurrentModuleId
-      ),
-    [conduits, modules, moduleBoundsMap, cages, conduitModuleMap]
-  );
-
-  const lightsAndSocketsPower = useMemo(
-    () =>
-      buildLightsAndSocketsPowerSummary(
-        objects,
-        cages,
-        modules,
-        moduleBoundsMap,
-        objectModuleMap
-      ),
-    [objects, cages, modules, moduleBoundsMap, objectModuleMap]
-  );
 
   const selectedObject = useMemo(
     () => (selectedKind === 'object' ? objects.find((o) => o.id === selectedId) || null : null),
@@ -613,10 +508,6 @@ export default function App({ authUser }: { authUser: User }) {
         ? annotations.find((a) => a.id === selectedId) || null
         : null,
     [annotations, selectedId, selectedKind]
-  );
-  const linkingObject = useMemo(
-    () => (linkingObjectId ? objects.find((o) => o.id === linkingObjectId) || null : null),
-    [objects, linkingObjectId]
   );
 
   const activeConduitPhaseSummary = useMemo(() => {
@@ -703,15 +594,31 @@ export default function App({ authUser }: { authUser: User }) {
   // ============================================================================
   // FIREBASE AUTH & CLOUD FIRESTORE SYNC
   // ============================================================================
-  // La sesión la gestiona AccessGate (Google o correo y contraseña, solo usuarios autorizados).
   useEffect(() => {
     if (!auth) {
       setCloudStatus('offline');
       return;
     }
-    setFbUser(authUser);
-    setCloudStatus('connected');
-  }, [authUser]);
+    const fbAuth = auth;
+    const initAuth = async () => {
+      try {
+        if (initialAuthToken) {
+          await signInWithCustomToken(fbAuth, initialAuthToken);
+        } else {
+          await signInAnonymously(fbAuth);
+        }
+      } catch (err) {
+        console.error('Error autenticando con Firebase:', err);
+        setCloudStatus('error');
+      }
+    };
+    initAuth();
+    const unsub = onAuthStateChanged(fbAuth, (user) => {
+      setFbUser(user);
+      if (user) setCloudStatus('connected');
+    });
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     if (!db || !fbUser) return;
@@ -774,13 +681,7 @@ export default function App({ authUser }: { authUser: User }) {
         ...o,
         moduleId:
           resolvedModMap.get(o.id) ||
-          getDirectCageModuleMatch(
-            o.leaderTarget?.x ?? o.x,
-            o.leaderTarget?.y ?? o.y,
-            cagesToUse,
-            modulesToUse,
-            boundsToUse
-          ).moduleId,
+          getDirectCageModuleMatch(o.x, o.y, cagesToUse, modulesToUse, boundsToUse).moduleId,
       }));
       const rawConduits = overrideData?.conduits || conduits;
       const conduitsToUse = rawConduits.map((c) => ({
@@ -813,20 +714,16 @@ export default function App({ authUser }: { authUser: User }) {
         'Plano Centro de Engorda'
       ).trim();
 
-      const infoPayload: CompanyInfo = customTitle
-        ? { ...infoToUse, centerName: targetTitle }
-        : infoToUse;
-
       const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'planos_centro_engorda', targetId);
       const payload = {
         title: targetTitle,
-        projectName: infoPayload.projectName || targetTitle,
-        clientName: infoPayload.clientName || '',
-        centerName: infoPayload.centerName || targetTitle,
-        coordinates: infoPayload.coordinates || '',
+        projectName: infoToUse.projectName || targetTitle,
+        clientName: infoToUse.clientName || '',
+        centerName: infoToUse.centerName || targetTitle,
+        coordinates: infoToUse.coordinates || '',
         updatedAt: new Date().toISOString(),
-        updatedBy: infoPayload.responsibleName || 'Usuario Técnico',
-        companyName: infoPayload.companyName || 'SERVICIOS BEQA SPA',
+        updatedBy: infoToUse.responsibleName || 'Usuario Técnico',
+        companyName: infoToUse.companyName || 'SERVICIOS BEQA SPA',
         totalObjects: objectsToUse.length,
         totalCages: cagesToUse.length,
         modules: modulesToUse,
@@ -838,13 +735,10 @@ export default function App({ authUser }: { authUser: User }) {
         symbolCatalog: catalogToUse,
         trunkLabel,
         showTrunkLabel,
-        companyInfo: infoPayload,
+        companyInfo: infoToUse,
       };
       const cleanPayload = JSON.parse(JSON.stringify(payload));
       await setDoc(docRef, cleanPayload);
-      if (!overrideData && customTitle) {
-        setCompanyInfo((prev) => ({ ...prev, centerName: targetTitle }));
-      }
       setCurrentBlueprintId(targetId);
       setBlueprintNameInput(targetTitle);
       notify(`Proyecto "${targetTitle}" guardado en la nube correctamente`, 'success');
@@ -940,155 +834,59 @@ export default function App({ authUser }: { authUser: User }) {
   // ============================================================================
   // MODAL AGREGAR SÍMBOLOS Y CATÁLOGO
   // ============================================================================
-  const buildDefaultSymbolSpec = (
-    symType: string,
-    label: string,
-    power: number,
-    amperage?: string,
-    ipGrade?: string,
-    luxThreshold?: string,
-    controlledCircuit?: string,
-    modShort = '200'
-  ) =>
-    symType === 'luminaria'
-      ? `Luz Fotoperiodo Sumergible ${power || 1000}W 5000K`
-      : symType === 'proyector_led'
-      ? `Proyector LED Exterior IP66 ${power || 400}W`
-      : symType === 'enchufe_220v'
-      ? `Toma Industrial CEE 220V ${amperage || '16A'} 2P+T ${ipGrade || 'IP67'}`
-      : symType === 'fotocelda'
-      ? `Fotocelda Crepuscular ${luxThreshold || '15 Lux'} (${controlledCircuit || `Módulo ${modShort}`})`
-      : symType === 'ponton'
-      ? 'Pontón Flotante'
-      : `${label} (${power}W)`;
-
   const openAddSymbolModal = (presetItem: SymbolTemplate | null = null) => {
+    const baseItem = presetItem || symbolCatalog[0];
     const defaultMod = modules[0]?.id || 'MOD-200';
-    if (presetItem) {
-      const symType = presetItem.type || 'luminaria';
-      const saved = savedSymbolPresets[symType] || {};
-      const defaultSpec = buildDefaultSymbolSpec(
-        symType,
-        presetItem.label,
-        Number(presetItem.power) || 0,
-        presetItem.amperage,
-        presetItem.ipGrade,
-        presetItem.luxThreshold,
-        presetItem.controlledCircuit
-      );
-
-      setBatchSymbolForm({
-        symbolType: symType,
-        genericName:
-          presetItem.genericName ||
-          saved.genericName ||
-          TYPE_GENERIC_LABELS[symType] ||
-          presetItem.label ||
-          'Componente Eléctrico',
-        spec: presetItem.spec || saved.spec || defaultSpec,
-        description: presetItem.description ?? saved.description ?? '',
-        phase: presetItem.phase || saved.phase || 'fotoperiodo',
-        power: presetItem.power !== undefined ? Number(presetItem.power) : Number(saved.power) || 0,
-        brand: presetItem.brand || saved.brand || 'Genérico',
-        quantity: saved.quantity || 4,
-        rotation:
-          presetItem.rotation ??
-          saved.rotation ??
-          (symType === 'proyector_led' ? 180 : 0),
-        customColor: presetItem.customColor ?? saved.customColor ?? '',
-        targetModuleId:
-          saved.targetModuleId && modules.some((m) => m.id === saved.targetModuleId)
-            ? saved.targetModuleId
-            : defaultMod,
-        saveInPalette: saved.saveInPalette ?? false,
-      });
-      setShowAddSymbolModal(true);
-      return;
-    }
-
-    const activeType = lastUsedSymbolType || 'luminaria';
-    const baseItem = symbolCatalog.find((s) => s.type === activeType) || symbolCatalog[0];
-    const symType = baseItem?.type || activeType;
-    const saved = savedSymbolPresets[symType] || {};
-    const defaultSpec = buildDefaultSymbolSpec(
-      symType,
-      baseItem?.label || TYPE_GENERIC_LABELS[symType] || 'Equipo',
-      Number(saved.power ?? baseItem?.power ?? 0)
-    );
+    const defaultSpec =
+      baseItem.type === 'luminaria'
+        ? `Luz Fotoperiodo Sumergible ${baseItem.power || 1000}W 5000K`
+        : baseItem.type === 'proyector_led'
+        ? `Proyector LED Exterior IP66 ${baseItem.power || 400}W`
+        : baseItem.type === 'enchufe_220v'
+        ? 'Toma Industrial CEE 220V 16A 2P+T IP67'
+        : baseItem.type === 'fotocelda'
+        ? 'Fotocelda Crepuscular 220V IP65 (15 Lux)'
+        : `${baseItem.label} (${baseItem.power}W)`;
 
     setBatchSymbolForm({
-      symbolType: symType,
-      genericName:
-        saved.genericName ||
-        baseItem?.genericName ||
-        TYPE_GENERIC_LABELS[symType] ||
-        baseItem?.label ||
-        'Componente Eléctrico',
-      spec: saved.spec || baseItem?.spec || defaultSpec,
-      description: saved.description ?? baseItem?.description ?? '',
-      phase: saved.phase || baseItem?.phase || 'fotoperiodo',
-      power:
-        saved.power !== undefined
-          ? Number(saved.power)
-          : Number(baseItem?.power) || 0,
-      brand: saved.brand || baseItem?.brand || 'Aqualed',
-      quantity: saved.quantity || 4,
-      rotation:
-        saved.rotation ??
-        baseItem?.rotation ??
-        (symType === 'proyector_led' ? 180 : 0),
-      customColor: saved.customColor ?? baseItem?.customColor ?? '',
-      targetModuleId:
-        saved.targetModuleId && modules.some((m) => m.id === saved.targetModuleId)
-          ? saved.targetModuleId
-          : defaultMod,
-      saveInPalette: saved.saveInPalette ?? false,
+      symbolType: baseItem.type || 'luminaria',
+      genericName: TYPE_GENERIC_LABELS[baseItem.type] || baseItem.label || 'Luz Fotoperiodo',
+      spec: defaultSpec,
+      phase: baseItem.phase || 'fotoperiodo',
+      power: Number(baseItem.power) || 0,
+      brand: baseItem.brand || 'Aqualed',
+      quantity: 4,
+      rotation: baseItem.rotation ?? (baseItem.type === 'proyector_led' ? 180 : 0),
+      customColor: baseItem.customColor || '',
+      targetModuleId: defaultMod,
+      saveInPalette: false,
     });
     setShowAddSymbolModal(true);
   };
 
   const handleBatchSymbolTypeChange = (newType: string) => {
-    const saved = savedSymbolPresets[newType];
     const templateMatch = symbolCatalog.find((s) => s.type === newType) || symbolCatalog[0];
-    const genericLabel =
-      saved?.genericName ||
-      templateMatch?.genericName ||
-      TYPE_GENERIC_LABELS[newType] ||
-      templateMatch?.label ||
-      'Componente Eléctrico';
-    const resolvedPower =
-      saved?.power !== undefined
-        ? Number(saved.power)
-        : Number(templateMatch?.power ?? 0);
-    const defaultSpec = buildDefaultSymbolSpec(
-      newType,
-      genericLabel,
-      resolvedPower,
-      templateMatch?.amperage,
-      templateMatch?.ipGrade,
-      templateMatch?.luxThreshold,
-      templateMatch?.controlledCircuit
-    );
+    const genericLabel = TYPE_GENERIC_LABELS[newType] || templateMatch?.label || 'Componente Eléctrico';
+    const defaultSpec =
+      newType === 'luminaria'
+        ? `Luz Fotoperiodo Sumergible ${templateMatch?.power ?? 1000}W 5000K`
+        : newType === 'proyector_led'
+        ? `Proyector LED Exterior IP66 ${templateMatch?.power ?? 400}W`
+        : newType === 'enchufe_220v'
+        ? 'Toma Industrial CEE 220V 16A 2P+T IP67'
+        : newType === 'fotocelda'
+        ? 'Fotocelda Crepuscular 220V IP65 (15 Lux)'
+        : `${genericLabel} (${templateMatch?.power ?? 1000}W)`;
 
     setBatchSymbolForm((prev) => ({
       ...prev,
       symbolType: newType,
       genericName: genericLabel,
-      spec: saved?.spec || templateMatch?.spec || defaultSpec,
-      description: saved?.description ?? templateMatch?.description ?? '',
-      phase: saved?.phase || templateMatch?.phase || prev.phase,
-      power: resolvedPower,
-      brand: saved?.brand || templateMatch?.brand || prev.brand,
-      rotation:
-        saved?.rotation ??
-        templateMatch?.rotation ??
-        (newType === 'proyector_led' ? 180 : 0),
-      customColor: saved?.customColor ?? templateMatch?.customColor ?? '',
-      targetModuleId:
-        saved?.targetModuleId && modules.some((m) => m.id === saved.targetModuleId)
-          ? saved.targetModuleId
-          : prev.targetModuleId,
-      quantity: saved?.quantity ?? prev.quantity,
+      spec: defaultSpec,
+      phase: templateMatch?.phase || prev.phase,
+      power: templateMatch?.power ?? prev.power,
+      brand: templateMatch?.brand || prev.brand,
+      rotation: newType === 'proyector_led' ? 180 : 0,
     }));
   };
 
@@ -1102,8 +900,6 @@ export default function App({ authUser }: { authUser: User }) {
         ? 'submersible'
         : symType === 'proyector_led'
         ? 'sun'
-        : symType === 'ponton'
-        ? 'ponton'
         : templateMatch?.icon || 'zap';
 
     const prefix = SYMBOL_PREFIX_MAP[symType] || symType.slice(0, 3).toUpperCase();
@@ -1139,8 +935,6 @@ export default function App({ authUser }: { authUser: User }) {
       batchSymbolForm.genericName.trim() ||
       TYPE_GENERIC_LABELS[symType] ||
       'Componente Eléctrico';
-    const cleanNotes = (batchSymbolForm.description || '').trim();
-    const finalDescription = cleanNotes || `${cleanSpec} · Marca: ${cleanBrand}.`;
 
     const newItems: PlanObject[] = [];
     for (let i = 0; i < qty; i++) {
@@ -1173,39 +967,16 @@ export default function App({ authUser }: { authUser: User }) {
         y: posY,
         moduleId: modId,
         locationLabel: `Pasillo ${targetMod?.name || modId}`,
-        description: finalDescription,
+        description: `${cleanSpec} · Marca: ${cleanBrand}.`,
         lastInspection: new Date().toISOString().slice(0, 10),
       });
     }
 
     setObjects((prev) => [...prev, ...newItems]);
 
-    const savedSnapshot: Partial<BatchSymbolForm> = {
-      symbolType: symType,
-      genericName: cleanGeneric,
-      spec: cleanSpec,
-      description: cleanNotes,
-      phase: batchSymbolForm.phase,
-      power: Number(batchSymbolForm.power) || 0,
-      brand: cleanBrand,
-      quantity: qty,
-      rotation: Number(batchSymbolForm.rotation) || 0,
-      customColor: batchSymbolForm.customColor || '',
-      targetModuleId: modId,
-      saveInPalette: batchSymbolForm.saveInPalette,
-    };
-    setSavedSymbolPresets((prev) => ({
-      ...prev,
-      [symType]: savedSnapshot,
-    }));
-    setLastUsedSymbolType(symType);
-
     const createdTemplate: SymbolTemplate = {
       type: symType,
-      label: cleanSpec || cleanGeneric,
-      genericName: cleanGeneric,
-      spec: cleanSpec,
-      description: cleanNotes,
+      label: cleanGeneric,
       brand: cleanBrand,
       icon: iconName,
       phase: batchSymbolForm.phase,
@@ -1217,17 +988,7 @@ export default function App({ authUser }: { authUser: User }) {
     setLastAction({ kind: 'place_object', template: createdTemplate });
 
     if (batchSymbolForm.saveInPalette) {
-      setSymbolCatalog((prev) => {
-        const existingIdx = prev.findIndex(
-          (item) =>
-            item.type === createdTemplate.type &&
-            item.label.toLowerCase() === createdTemplate.label.toLowerCase()
-        );
-        if (existingIdx >= 0) {
-          return prev.map((item, idx) => (idx === existingIdx ? createdTemplate : item));
-        }
-        return [...prev, createdTemplate];
-      });
+      setSymbolCatalog((prev) => [...prev, { ...createdTemplate, label: cleanSpec }]);
     }
 
     if (newItems.length > 0) {
@@ -1302,16 +1063,10 @@ export default function App({ authUser }: { authUser: User }) {
     }
 
     const mappedType = ICON_TO_TYPE_MAP[catalogForm.icon] || 'tablero';
-    const cleanBrand = (catalogForm.brand || '').trim() || 'Genérico';
-    const cleanSpec = (catalogForm.spec || '').trim();
-    const cleanDesc = (catalogForm.description || '').trim();
     const newItem: SymbolTemplate = {
       type: mappedType,
       label: cleanLabel,
-      genericName: TYPE_GENERIC_LABELS[mappedType] || cleanLabel,
-      spec: cleanSpec || cleanLabel,
-      description: cleanDesc,
-      brand: cleanBrand,
+      brand: (catalogForm.brand || '').trim() || 'Genérico',
       icon: catalogForm.icon,
       phase: catalogForm.phase,
       power: Number(catalogForm.power) || 0,
@@ -1320,21 +1075,6 @@ export default function App({ authUser }: { authUser: User }) {
       ...(mappedType === 'enchufe_220v' ? { amperage: '16A', ipGrade: 'IP67' } : {}),
       ...(mappedType === 'fotocelda' ? { luxThreshold: '15 Lux' } : {}),
     };
-
-    setSavedSymbolPresets((prev) => ({
-      ...prev,
-      [mappedType]: {
-        symbolType: mappedType,
-        genericName: newItem.genericName,
-        spec: newItem.spec,
-        description: newItem.description,
-        brand: cleanBrand,
-        phase: newItem.phase,
-        power: newItem.power,
-        rotation: newItem.rotation,
-        customColor: newItem.customColor,
-      },
-    }));
 
     if (catalogForm.editingIndex !== null && symbolCatalog[catalogForm.editingIndex]) {
       const updated = symbolCatalog.map((item, idx) =>
@@ -1354,8 +1094,6 @@ export default function App({ authUser }: { authUser: User }) {
     setCatalogForm({
       editingIndex: null,
       label: '',
-      spec: '',
-      description: '',
       brand: '',
       icon: 'submersible',
       phase: 'fotoperiodo',
@@ -1373,8 +1111,6 @@ export default function App({ authUser }: { authUser: User }) {
     setCatalogForm({
       editingIndex: idx,
       label: item.label,
-      spec: item.spec || '',
-      description: item.description || '',
       brand: item.brand || '',
       icon: item.icon || (item.type === 'luminaria' ? 'submersible' : 'zap'),
       phase: item.phase || 'control',
@@ -1883,8 +1619,7 @@ export default function App({ authUser }: { authUser: User }) {
       x: newX,
       y: newY,
       moduleId: modId,
-      leaderTarget: null,
-      locationLabel: sourceObj.locationLabel || '',
+      locationLabel: `${sourceObj.locationLabel || ''} (Copia)`.trim(),
     };
 
     setObjects((prev) => [...prev, clonedObj]);
@@ -2090,10 +1825,6 @@ export default function App({ authUser }: { authUser: User }) {
 
         if (selectedObject) {
           e.preventDefault();
-          if (lockProjectors && selectedObject.type === 'proyector_led') {
-            notify('Los proyectores están fijados. Desbloquéalos si deseas moverlos.', 'warn');
-            return;
-          }
           if (!e.repeat) pushHistory();
           setObjects((prev) =>
             prev.map((o) => {
@@ -2239,11 +1970,6 @@ export default function App({ authUser }: { authUser: User }) {
           setConduitBranchAnchor(null);
           setActiveTool('select');
           notify('Trazo de canalización cancelado', 'info');
-        } else if (activeTool === 'pick_leader') {
-          setLinkingObjectId(null);
-          setCursorSvgPos(null);
-          setActiveTool('select');
-          notify('Vinculación de punto real cancelada', 'info');
         } else if (activeTool !== 'select') {
           setActiveTool('select');
         } else if (showPreviewModal) {
@@ -2311,67 +2037,49 @@ export default function App({ authUser }: { authUser: User }) {
     const modShort = modId === 'MOD-200' ? '200' : '100';
     const prefix = SYMBOL_PREFIX_MAP[placeTemplate.type] || placeTemplate.type.slice(0, 3).toUpperCase();
     const count = objects.filter((o) => o.type === placeTemplate.type).length + 1;
-    const saved = savedSymbolPresets[placeTemplate.type] || {};
-    const resolvedPower =
-      placeTemplate.power !== undefined ? Number(placeTemplate.power) : Number(saved.power ?? 0);
-    const defaultSpec = buildDefaultSymbolSpec(
-      placeTemplate.type,
-      placeTemplate.label,
-      resolvedPower,
-      placeTemplate.amperage,
-      placeTemplate.ipGrade,
-      placeTemplate.luxThreshold,
-      placeTemplate.controlledCircuit,
-      modShort
-    );
-
-    const resolvedSpec = placeTemplate.spec || saved.spec || defaultSpec;
-    const resolvedBrand = placeTemplate.brand || saved.brand || 'Genérico';
-    const resolvedPhase = placeTemplate.phase || saved.phase || 'control';
-    const resolvedRotation =
-      placeTemplate.rotation ?? saved.rotation ?? (placeTemplate.type === 'proyector_led' ? 180 : 0);
-    const resolvedColor = placeTemplate.customColor ?? saved.customColor ?? '';
-    const resolvedDescription =
-      placeTemplate.description || saved.description || `${resolvedSpec} incorporado en pasillo.`;
+    const defaultSpec =
+      placeTemplate.type === 'luminaria'
+        ? `Luz Fotoperiodo Sumergible ${placeTemplate.power || 1000}W 5000K`
+        : placeTemplate.type === 'proyector_led'
+        ? `Proyector LED Exterior IP66 ${placeTemplate.power || 400}W`
+        : placeTemplate.type === 'enchufe_220v'
+        ? `Toma Industrial CEE 220V ${placeTemplate.amperage || '16A'} 2P+T ${placeTemplate.ipGrade || 'IP67'}`
+        : placeTemplate.type === 'fotocelda'
+        ? `Fotocelda Crepuscular ${placeTemplate.luxThreshold || '15 Lux'} (${placeTemplate.controlledCircuit || `Módulo ${modShort}`})`
+        : `${placeTemplate.label} (${placeTemplate.power}W)`;
 
     const genericName =
-      placeTemplate.genericName ||
-      saved.genericName ||
-      TYPE_GENERIC_LABELS[placeTemplate.type] ||
-      placeTemplate.label ||
-      'Componente Eléctrico';
+      TYPE_GENERIC_LABELS[placeTemplate.type] || placeTemplate.label || 'Componente Eléctrico';
 
     const newObj: PlanObject = {
       id: `OBJ-${Date.now()}`,
       tag: `${prefix}-${modShort}-${String(count).padStart(2, '0')}`,
       genericName,
-      brand: resolvedBrand,
+      brand: placeTemplate.brand || 'Genérico',
       type: placeTemplate.type,
       icon:
         placeTemplate.type === 'luminaria'
           ? 'submersible'
           : placeTemplate.type === 'proyector_led'
           ? 'sun'
-          : placeTemplate.type === 'ponton'
-          ? 'ponton'
           : placeTemplate.icon,
-      phase: resolvedPhase,
-      power: resolvedPower,
-      rotation: resolvedRotation,
+      phase: placeTemplate.phase,
+      power: placeTemplate.power,
+      rotation: placeTemplate.rotation ?? (placeTemplate.type === 'proyector_led' ? 180 : 0),
       flipX: false,
       flipY: false,
-      customColor: resolvedColor,
+      customColor: placeTemplate.customColor || '',
       amperage: placeTemplate.amperage || '16A',
       ipGrade: placeTemplate.ipGrade || 'IP67',
       luxThreshold: placeTemplate.luxThreshold || '15 Lux',
       controlledCircuit: placeTemplate.controlledCircuit || `Contactor Módulo ${modShort}`,
-      spec: resolvedSpec,
+      spec: defaultSpec,
       status: 'operativo',
       x: snapped.x,
       y: snapped.y,
       moduleId: modId,
       locationLabel: `Pasillo ${modId}`,
-      description: resolvedDescription,
+      description: `${defaultSpec} incorporado en pasillo.`,
       lastInspection: new Date().toISOString().slice(0, 10),
     };
     setObjects((prev) => [...prev, newObj]);
@@ -2468,57 +2176,10 @@ export default function App({ authUser }: { authUser: User }) {
     );
   };
 
-  const startPickLeader = (obj: PlanObject) => {
-    setLinkingObjectId(obj.id);
-    setSelectedId(obj.id);
-    setSelectedKind('object');
-    setCursorSvgPos(obj.leaderTarget || { x: obj.x, y: obj.y });
-    setActiveTool('pick_leader');
-    if (autoHideRightPanel) {
-      setShowRightSidebar(false);
-    }
-    notify(`Haz clic en el plano en el punto real donde va instalado "${obj.tag}"`, 'info');
-  };
-
-  const applyLeaderTargetAtCoords = (objId: string, rawX: number, rawY: number) => {
-    const targetPt = { x: Math.round(rawX), y: Math.round(rawY) };
-    const modId = detectModuleId(targetPt.x, targetPt.y);
-    pushHistory();
-    let tagLabel = '';
-    setObjects((prev) =>
-      prev.map((obj) => {
-        if (obj.id !== objId) return obj;
-        tagLabel = obj.tag;
-        return {
-          ...obj,
-          leaderTarget: targetPt,
-          leaderArrow: obj.leaderArrow !== false,
-          leaderStyle: obj.leaderStyle || 'solid',
-          moduleId: modId,
-        };
-      })
-    );
-    setLinkingObjectId(null);
-    setCursorSvgPos(null);
-    setActiveTool('select');
-    setSelectedId(objId);
-    setSelectedKind('object');
-    notify(
-      tagLabel
-        ? `"${tagLabel}" vinculado a su punto real de instalación`
-        : 'Punto real de instalación vinculado',
-      'success'
-    );
-  };
-
   const handleCanvasMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
     const coords = clientToSvgCoords(e.clientX, e.clientY);
 
-    if (activeTool === 'pick_leader' && linkingObjectId) {
-      applyLeaderTargetAtCoords(linkingObjectId, coords.x, coords.y);
-      return;
-    }
     if (activeTool === 'place') {
       placeSymbolAtCoords(coords.x, coords.y);
       return;
@@ -2572,40 +2233,21 @@ export default function App({ authUser }: { authUser: User }) {
   const handleCanvasMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     const coords = clientToSvgCoords(e.clientX, e.clientY);
 
-    if (activeTool === 'pick_leader' && linkingObjectId) {
-      setCursorSvgPos({ x: Math.round(coords.x), y: Math.round(coords.y) });
-      return;
-    }
-
     if (activeTool === 'draw_conduit') {
       const nextPt = getConduitDrawPoint(coords.x, coords.y, drawingPoints, conduitBranchAnchor);
       setCursorSvgPos(nextPt);
       return;
     }
 
-    if (draggingLeaderObjId) {
-      const nextPt = { x: Math.round(coords.x), y: Math.round(coords.y) };
-      const modId = detectModuleId(nextPt.x, nextPt.y);
-      setObjects((prev) =>
-        prev.map((obj) =>
-          obj.id === draggingLeaderObjId
-            ? { ...obj, leaderTarget: nextPt, moduleId: modId }
-            : obj
-        )
-      );
-      return;
-    }
-
     if (draggingObjId) {
       const snapped = applySnap(coords.x, coords.y);
+      const modId = detectModuleId(snapped.x, snapped.y);
       setObjects((prev) =>
-        prev.map((obj) => {
-          if (obj.id !== draggingObjId) return obj;
-          const modId = obj.leaderTarget
-            ? detectModuleId(obj.leaderTarget.x, obj.leaderTarget.y)
-            : detectModuleId(snapped.x, snapped.y);
-          return { ...obj, x: snapped.x, y: snapped.y, moduleId: modId };
-        })
+        prev.map((obj) =>
+          obj.id === draggingObjId
+            ? { ...obj, x: snapped.x, y: snapped.y, moduleId: modId }
+            : obj
+        )
       );
       return;
     }
@@ -2668,7 +2310,6 @@ export default function App({ authUser }: { authUser: User }) {
 
   const handleCanvasMouseUp = () => {
     setDraggingObjId(null);
-    setDraggingLeaderObjId(null);
     setDraggingCageId(null);
     setDraggingModuleId(null);
     setDraggingAnnotationId(null);
@@ -2682,7 +2323,6 @@ export default function App({ authUser }: { authUser: User }) {
 
   const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
     e.preventDefault();
-    if (lockZoom) return;
     const factor = e.deltaY < 0 ? 1.08 : 0.92;
     setZoom((z) => Math.min(2.5, Math.max(0.4, Number((z * factor).toFixed(2)))));
   };
@@ -2695,7 +2335,6 @@ export default function App({ authUser }: { authUser: User }) {
       pinchRef.current = { active: true, initialDist: dist, initialZoom: zoom };
       setIsPanning(false);
       setDraggingObjId(null);
-      setDraggingLeaderObjId(null);
       setDraggingCageId(null);
       setDraggingModuleId(null);
       setDraggingAnnotationId(null);
@@ -2706,10 +2345,6 @@ export default function App({ authUser }: { authUser: User }) {
       const touch = e.touches[0];
       const coords = clientToSvgCoords(touch.clientX, touch.clientY);
 
-      if (activeTool === 'pick_leader' && linkingObjectId) {
-        applyLeaderTargetAtCoords(linkingObjectId, coords.x, coords.y);
-        return;
-      }
       if (activeTool === 'place') {
         placeSymbolAtCoords(coords.x, coords.y);
         return;
@@ -2757,7 +2392,6 @@ export default function App({ authUser }: { authUser: User }) {
   const handleCanvasTouchMove = (e: React.TouchEvent<SVGSVGElement>) => {
     if (e.touches.length === 2 && pinchRef.current.active) {
       e.preventDefault();
-      if (lockZoom) return;
       const t1 = e.touches[0];
       const t2 = e.touches[1];
       const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
@@ -2772,33 +2406,17 @@ export default function App({ authUser }: { authUser: User }) {
 
     if (e.touches.length === 1) {
       const touch = e.touches[0];
-      if (draggingLeaderObjId) {
-        e.preventDefault();
-        const coords = clientToSvgCoords(touch.clientX, touch.clientY);
-        const nextPt = { x: Math.round(coords.x), y: Math.round(coords.y) };
-        const modId = detectModuleId(nextPt.x, nextPt.y);
-        setObjects((prev) =>
-          prev.map((obj) =>
-            obj.id === draggingLeaderObjId
-              ? { ...obj, leaderTarget: nextPt, moduleId: modId }
-              : obj
-          )
-        );
-        return;
-      }
-
       if (draggingObjId) {
         e.preventDefault();
         const coords = clientToSvgCoords(touch.clientX, touch.clientY);
         const snapped = applySnap(coords.x, coords.y);
+        const modId = detectModuleId(snapped.x, snapped.y);
         setObjects((prev) =>
-          prev.map((obj) => {
-            if (obj.id !== draggingObjId) return obj;
-            const modId = obj.leaderTarget
-              ? detectModuleId(obj.leaderTarget.x, obj.leaderTarget.y)
-              : detectModuleId(snapped.x, snapped.y);
-            return { ...obj, x: snapped.x, y: snapped.y, moduleId: modId };
-          })
+          prev.map((obj) =>
+            obj.id === draggingObjId
+              ? { ...obj, x: snapped.x, y: snapped.y, moduleId: modId }
+              : obj
+          )
         );
         return;
       }
@@ -2815,7 +2433,6 @@ export default function App({ authUser }: { authUser: User }) {
   const handleCanvasTouchEnd = () => {
     pinchRef.current.active = false;
     setDraggingObjId(null);
-    setDraggingLeaderObjId(null);
     setDraggingCageId(null);
     setDraggingModuleId(null);
     setDraggingAnnotationId(null);
@@ -2937,13 +2554,62 @@ export default function App({ authUser }: { authUser: User }) {
     e.target.value = '';
   };
 
+  const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(String(reader.result || '{}'));
+        if (data.modules && data.cages && data.objects) {
+          pushHistory();
+          setHoveredObj(null);
+          setModules(data.modules);
+          setCages(data.cages);
+          setObjects(data.objects);
+          if (Array.isArray(data.conduits)) setConduits(data.conduits);
+          if (Array.isArray(data.annotations)) setAnnotations(data.annotations);
+          if (data.phaseConfigs && typeof data.phaseConfigs === 'object') {
+            setPhaseConfigs((prev) => ({ ...prev, ...data.phaseConfigs }));
+          }
+          if (Array.isArray(data.symbolCatalog) && data.symbolCatalog.length > 0) {
+            const normalizedCatalog = ensureProyectorInCatalog(data.symbolCatalog);
+            setSymbolCatalog(normalizedCatalog);
+            setPlaceTemplate(normalizedCatalog[0]);
+          }
+          if (typeof data.trunkLabel === 'string') setTrunkLabel(data.trunkLabel);
+          if (typeof data.showTrunkLabel === 'boolean') setShowTrunkLabel(data.showTrunkLabel);
+          if (data.companyInfo) {
+            setCompanyInfo((prev) => ({
+              ...INITIAL_COMPANY_INFO,
+              ...prev,
+              ...data.companyInfo,
+              technicalNote:
+                data.companyInfo.technicalNote !== undefined
+                  ? data.companyInfo.technicalNote
+                  : INITIAL_COMPANY_INFO.technicalNote,
+            }));
+            if (data.companyInfo.centerName) setBlueprintNameInput(data.companyInfo.centerName);
+          }
+          setSelectedId(null);
+          notify('Plano cargado exitosamente desde archivo', 'success');
+        } else {
+          notify('Formato de archivo inválido', 'warn');
+        }
+      } catch {
+        notify('No se pudo leer el archivo', 'warn');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
   const handleExportPNG = () => {
     const svgString = generateSvgStringForExport(
       svgRef.current,
       moduleBoundsMap,
       annotations,
-      false,
-      objects
+      false
     );
     if (!svgString) return;
 
@@ -2986,7 +2652,6 @@ export default function App({ authUser }: { authUser: User }) {
       summarizedEquipment,
       conduits,
       cableSummaryByPhase,
-      lightsAndSocketsPower,
       phaseConfigs,
       calculateConduitMetrics,
       getConduitModuleId: getConduitCurrentModuleId,
@@ -3047,13 +2712,6 @@ export default function App({ authUser }: { authUser: User }) {
         safeModules,
         moduleBoundsMap
       );
-      const freshLightsAndSocketsPower = buildLightsAndSocketsPowerSummary(
-        safeObjects,
-        safeCages,
-        safeModules,
-        moduleBoundsMap,
-        freshModuleMap
-      );
       const fileName = `${slugifyCenterFileName(companyInfo, 'plano_centro')}.pdf`;
 
       const htmlDoc = buildTechnicalSheetPreviewHtml({
@@ -3068,7 +2726,6 @@ export default function App({ authUser }: { authUser: User }) {
         safeModules,
         moduleBoundsMap,
         safeSummary,
-        lightsAndSocketsPower: freshLightsAndSocketsPower,
         phaseConfigs,
         calculateConduitMetrics,
         resolveConduitModuleId: (c, cagesList, modsList) =>
@@ -3122,7 +2779,6 @@ export default function App({ authUser }: { authUser: User }) {
           modules: safeModules,
           moduleBoundsMap,
           summarizedEquipment: safeSummary,
-          lightsAndSocketsPower: freshLightsAndSocketsPower,
           phaseConfigs,
           conduitPhaseConfig: CONDUIT_PHASE_CONFIG,
           typeGenericLabels: TYPE_GENERIC_LABELS,
@@ -3189,6 +2845,13 @@ export default function App({ authUser }: { authUser: User }) {
     >
       {/* Inputs ocultos globales y lista compartida de tipos de canalización */}
       <input
+        ref={jsonInputRef}
+        type="file"
+        accept=".json"
+        className="hidden"
+        onChange={handleImportJSON}
+      />
+      <input
         ref={logoInputRef}
         type="file"
         accept="image/*"
@@ -3234,20 +2897,8 @@ export default function App({ authUser }: { authUser: User }) {
         }
         onOpenNewProjectModal={() => setShowNewProjectModal(true)}
         savedBlueprintsCount={savedBlueprints.length}
-        onOpenCloudModal={() => {
-          setCloudModalSaveAsNew(false);
-          setShowCloudModal(true);
-        }}
+        onOpenCloudModal={() => setShowCloudModal(true)}
         onSaveToCloud={() => handleSaveToCloud()}
-        onOpenSaveAsNewModal={() => {
-          const baseName = (companyInfo.centerName || blueprintNameInput || 'Plano').trim();
-          const suggested = /\s+v\d+$/i.test(baseName)
-            ? baseName.replace(/\s+v(\d+)$/i, (_, n) => ` v${Number(n) + 1}`)
-            : `${baseName} v2`;
-          setBlueprintNameInput(suggested);
-          setCloudModalSaveAsNew(true);
-          setShowCloudModal(true);
-        }}
         isSavingCloud={isSavingCloud}
         cloudStatus={cloudStatus}
         snapToWalkway={snapToWalkway}
@@ -3260,6 +2911,7 @@ export default function App({ authUser }: { authUser: User }) {
         onExportPNG={handleExportPNG}
         onOpenPreviewModal={() => setShowPreviewModal(true)}
         onExportPDF={handleExportPDF}
+        onTriggerJsonImport={() => jsonInputRef.current?.click()}
         isFullscreen={isFullscreen}
         onToggleFullscreen={toggleFullscreen}
       />
@@ -3368,11 +3020,7 @@ export default function App({ authUser }: { authUser: User }) {
           hasClipboardItem={Boolean(clipboardItem)}
           onPasteFromClipboard={pasteFromClipboard}
           activeTool={activeTool}
-          onCancelTool={() => {
-            setLinkingObjectId(null);
-            setCursorSvgPos(null);
-            setActiveTool('select');
-          }}
+          onCancelTool={() => setActiveTool('select')}
           placeTemplate={placeTemplate}
           placeShapeTemplate={placeShapeTemplate}
           newCageSizeMeters={newCageSizeMeters}
@@ -3391,14 +3039,10 @@ export default function App({ authUser }: { authUser: User }) {
           isPanning={isPanning}
           pan={pan}
           zoom={zoom}
-          onZoomIn={() => {
-            if (!lockZoom) setZoom((z) => Math.min(2.5, Number((z + 0.1).toFixed(2))));
-          }}
-          onZoomOut={() => {
-            if (!lockZoom) setZoom((z) => Math.max(0.4, Number((z - 0.1).toFixed(2))));
-          }}
+          onZoomIn={() => setZoom((z) => Math.min(2.5, Number((z + 0.1).toFixed(2))))}
+          onZoomOut={() => setZoom((z) => Math.max(0.4, Number((z - 0.1).toFixed(2))))}
           onResetView={() => {
-            if (!lockZoom) setZoom(0.84);
+            setZoom(0.84);
             setPan({ x: 24, y: 14 });
           }}
           onCanvasMouseDown={handleCanvasMouseDown}
@@ -3442,27 +3086,6 @@ export default function App({ authUser }: { authUser: User }) {
             if (openInspector) setShowRightSidebar(true);
           }}
           lockCages={lockCages}
-          lockProjectors={lockProjectors}
-          onToggleLockProjectors={() =>
-            setLockProjectors((prev) => {
-              const next = !prev;
-              notify(
-                next
-                  ? 'Proyectores LED fijados (bloqueados contra movimiento)'
-                  : 'Proyectores LED desbloqueados (se pueden mover)',
-                'info'
-              );
-              return next;
-            })
-          }
-          lockZoom={lockZoom}
-          onToggleLockZoom={() =>
-            setLockZoom((prev) => {
-              const next = !prev;
-              notify(next ? 'Zoom del plano fijado' : 'Zoom del plano desbloqueado', 'info');
-              return next;
-            })
-          }
           onCageMouseDown={(e, cage) => {
             if (activeTool !== 'select' || e.button !== 0) return;
             e.stopPropagation();
@@ -3519,12 +3142,9 @@ export default function App({ authUser }: { authUser: User }) {
           onObjectMouseDown={(e, obj) => {
             if (activeTool !== 'select' || e.button !== 0) return;
             e.stopPropagation();
+            pushHistory();
             setSelectedId(obj.id);
             setSelectedKind('object');
-            if (lockProjectors && obj.type === 'proyector_led') {
-              return;
-            }
-            pushHistory();
             setDraggingObjId(obj.id);
           }}
           onObjectDoubleClick={(e, obj) => {
@@ -3537,55 +3157,14 @@ export default function App({ authUser }: { authUser: User }) {
           onObjectTouchStart={(e, obj) => {
             if (activeTool !== 'select') return;
             e.stopPropagation();
+            pushHistory();
             setSelectedId(obj.id);
             setSelectedKind('object');
-            if (lockProjectors && obj.type === 'proyector_led') {
-              return;
-            }
-            pushHistory();
             setDraggingObjId(obj.id);
           }}
           onHoverObject={setHoveredObj}
           activeHoveredObj={activeHoveredObj}
           draggingObjId={draggingObjId}
-          selectedObject={selectedObject}
-          linkingObject={linkingObject}
-          onStartPickLeader={startPickLeader}
-          onClearLeader={(obj) => {
-            pushHistory();
-            setObjects((prev) =>
-              prev.map((o) =>
-                o.id === obj.id
-                  ? { ...o, leaderTarget: null, moduleId: detectModuleId(o.x, o.y) }
-                  : o
-              )
-            );
-            notify(`Vínculo eliminado de "${obj.tag}"`, 'info');
-          }}
-          onToggleLeaderArrow={(obj) => {
-            pushHistory();
-            setObjects((prev) =>
-              prev.map((o) =>
-                o.id === obj.id ? { ...o, leaderArrow: o.leaderArrow === false } : o
-              )
-            );
-          }}
-          onLeaderHandleMouseDown={(e, obj) => {
-            if (activeTool !== 'select' || e.button !== 0) return;
-            e.stopPropagation();
-            pushHistory();
-            setSelectedId(obj.id);
-            setSelectedKind('object');
-            setDraggingLeaderObjId(obj.id);
-          }}
-          onLeaderHandleTouchStart={(e, obj) => {
-            if (activeTool !== 'select') return;
-            e.stopPropagation();
-            pushHistory();
-            setSelectedId(obj.id);
-            setSelectedKind('object');
-            setDraggingLeaderObjId(obj.id);
-          }}
           companyInfo={companyInfo}
           mapsHref={mapsHref}
         />
@@ -3608,7 +3187,6 @@ export default function App({ authUser }: { authUser: User }) {
             getObjectCurrentModuleId={getObjectCurrentModuleId}
             onDeleteObject={(id) => deleteObject(id)}
             onUpdateObject={updateSelectedObject}
-            onStartPickLeader={startPickLeader}
             phaseConfigs={phaseConfigs}
             circuitEditorMode={circuitEditorMode}
             setCircuitEditorMode={setCircuitEditorMode}
@@ -3685,24 +3263,15 @@ export default function App({ authUser }: { authUser: User }) {
             darkMode={darkMode}
             blueprintNameInput={blueprintNameInput}
             setBlueprintNameInput={setBlueprintNameInput}
-            onSaveNewToCloud={async (slugId, title) => {
-              await handleSaveToCloud(slugId, title);
-              setCloudModalSaveAsNew(false);
-              setShowCloudModal(false);
-            }}
+            onSaveNewToCloud={(slugId, title) => handleSaveToCloud(slugId, title)}
             isSavingCloud={isSavingCloud}
             cloudSearchQuery={cloudSearchQuery}
             setCloudSearchQuery={setCloudSearchQuery}
             filteredBlueprints={filteredBlueprints}
-            existingBlueprintIds={savedBlueprints.map((b) => b.id)}
             currentBlueprintId={currentBlueprintId}
-            saveAsNewOnly={cloudModalSaveAsNew}
             onLoadFromCloud={handleLoadFromCloud}
             onDeleteFromCloud={handleDeleteFromCloud}
-            onClose={() => {
-              setShowCloudModal(false);
-              setCloudModalSaveAsNew(false);
-            }}
+            onClose={() => setShowCloudModal(false)}
           />
         )}
 
@@ -3714,20 +3283,15 @@ export default function App({ authUser }: { authUser: User }) {
             }
             mapsHref={mapsHref}
             svgHtml={
-              generateSvgStringForExport(svgRef.current, moduleBoundsMap, annotations, true, objects) || ''
+              generateSvgStringForExport(svgRef.current, moduleBoundsMap, annotations, true) || ''
             }
             cagesCount={cages.length}
             activeCagesCount={metrics.activeCages}
             objectsCount={objects.length}
-            suppliedPowerKw={metrics.suppliedPowerKw}
             totalPowerKw={metrics.totalPowerKw}
             totalCableMeters={totalCableMeters}
             conduitsCount={conduits.length}
-            summarizedEquipment={summarizedEquipment}
-            phaseConfigs={phaseConfigs}
             cableSummaryByPhase={cableSummaryByPhase}
-            conductorTotals={conductorTotals}
-            lightsAndSocketsPower={lightsAndSocketsPower}
             onExportPNG={handleExportPNG}
             onExportPDF={handleExportPDF}
             onClose={() => setShowPreviewModal(false)}
@@ -3742,8 +3306,6 @@ export default function App({ authUser }: { authUser: User }) {
             summarizedEquipment={summarizedEquipment}
             conduits={conduits}
             cableSummaryByPhase={cableSummaryByPhase}
-            conductorTotals={conductorTotals}
-            lightsAndSocketsPower={lightsAndSocketsPower}
             phaseConfigs={phaseConfigs}
             calculateConduitMetrics={calculateConduitMetrics}
             getConduitCurrentModuleId={getConduitCurrentModuleId}
