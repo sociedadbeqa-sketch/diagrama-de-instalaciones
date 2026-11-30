@@ -1,9 +1,12 @@
 import React from 'react';
 import {
   AlertTriangle,
+  ArrowUpRight,
   ClipboardPaste,
+  Crosshair,
   ExternalLink,
   Grid,
+  Lock,
   MapPin,
   Maximize2,
   PanelLeftClose,
@@ -11,6 +14,8 @@ import {
   PanelRightOpen,
   Route,
   Sun,
+  Trash2,
+  Unlock,
   Zap,
   ZoomIn,
   ZoomOut,
@@ -50,6 +55,8 @@ interface PlanCanvasProps {
   metricsSummary: {
     totalPower: number;
     totalPowerKw: string;
+    suppliedPower?: number;
+    suppliedPowerKw?: string;
     activeCages: number;
     alertCount: number;
   };
@@ -99,6 +106,10 @@ interface PlanCanvasProps {
   trunkLabel: string;
   onTrunkSelect: (openInspector: boolean) => void;
   lockCages: boolean;
+  lockProjectors: boolean;
+  onToggleLockProjectors: () => void;
+  lockZoom: boolean;
+  onToggleLockZoom: () => void;
   onCageMouseDown: (e: React.MouseEvent, cage: Cage) => void;
   onCageDoubleClick: (e: React.MouseEvent, cage: Cage) => void;
   conduits: Conduit[];
@@ -120,6 +131,13 @@ interface PlanCanvasProps {
   onHoverObject: (obj: PlanObject | null) => void;
   activeHoveredObj: PlanObject | null;
   draggingObjId: string | null;
+  selectedObject: PlanObject | null;
+  linkingObject: PlanObject | null;
+  onStartPickLeader: (obj: PlanObject) => void;
+  onClearLeader: (obj: PlanObject) => void;
+  onToggleLeaderArrow: (obj: PlanObject) => void;
+  onLeaderHandleMouseDown: (e: React.MouseEvent, obj: PlanObject) => void;
+  onLeaderHandleTouchStart: (e: React.TouchEvent, obj: PlanObject) => void;
   companyInfo: CompanyInfo;
   mapsHref: string;
 }
@@ -175,6 +193,10 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
   trunkLabel,
   onTrunkSelect,
   lockCages,
+  lockProjectors,
+  onToggleLockProjectors,
+  lockZoom,
+  onToggleLockZoom,
   onCageMouseDown,
   onCageDoubleClick,
   conduits,
@@ -196,6 +218,13 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
   onHoverObject,
   activeHoveredObj,
   draggingObjId,
+  selectedObject,
+  linkingObject,
+  onStartPickLeader,
+  onClearLeader,
+  onToggleLeaderArrow,
+  onLeaderHandleMouseDown,
+  onLeaderHandleTouchStart,
   companyInfo,
   mapsHref,
 }) => {
@@ -232,7 +261,16 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
           <span className="flex items-center gap-1 text-amber-500">
             <Sun className="w-3.5 h-3.5" /> {metricsSummary.activeCages} con Fotoperiodo
           </span>
-          <span className="flex items-center gap-1 text-emerald-500">
+          <span
+            className="flex items-center gap-1 text-indigo-500"
+            title="Potencia suministrada por tableros eléctricos"
+          >
+            <Zap className="w-3.5 h-3.5" /> {metricsSummary.suppliedPowerKw ?? '0.00'} kW Sum.
+          </span>
+          <span
+            className="flex items-center gap-1 text-emerald-500"
+            title="Potencia total instalada de equipos (sin tableros)"
+          >
             <Zap className="w-3.5 h-3.5" /> {metricsSummary.totalPowerKw} kW
           </span>
           <span className="flex items-center gap-1 text-rose-500">
@@ -254,6 +292,26 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
             </span>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={onToggleLockProjectors}
+          className={`px-2.5 py-1.5 rounded-xl border shadow-sm flex items-center gap-1.5 text-xs font-extrabold transition-colors ${
+            lockProjectors
+              ? 'bg-amber-500 text-slate-950 border-amber-400'
+              : darkMode
+              ? 'bg-slate-900/95 border-slate-700 text-slate-200 hover:bg-slate-800'
+              : 'bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+          title={
+            lockProjectors
+              ? 'Proyectores LED fijados (clic para desbloquear movimiento)'
+              : 'Fijar posición de los proyectores LED en el plano'
+          }
+        >
+          {lockProjectors ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+          <span>{lockProjectors ? 'Proyectores Fijos' : 'Fijar Proyectores'}</span>
+        </button>
 
         {activeTool === 'place' && (
           <div className="px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-extrabold shadow-md flex items-center gap-2">
@@ -328,6 +386,72 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
             </button>
           </div>
         )}
+
+        {activeTool === 'pick_leader' && linkingObject && (
+          <div className="px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-extrabold shadow-md flex items-center gap-2">
+            <Crosshair className="w-3.5 h-3.5 shrink-0" />
+            <span>Haz clic en el punto real donde va instalado {linkingObject.tag}</span>
+            <button
+              type="button"
+              onClick={onCancelTool}
+              className="px-1.5 py-0.5 bg-white/20 rounded-md hover:bg-white/30"
+            >
+              Cancelar
+            </button>
+          </div>
+        )}
+
+        {activeTool === 'select' &&
+          selectedObject &&
+          (selectedObject.type === 'enchufe_220v' || Boolean(selectedObject.leaderTarget)) && (
+            <div
+              className={`px-2.5 py-1 rounded-xl border shadow-sm flex items-center gap-1.5 text-xs font-extrabold ${
+                darkMode
+                  ? 'bg-slate-900/95 border-blue-700/80 text-slate-100'
+                  : 'bg-white/95 border-blue-200 text-slate-800'
+              }`}
+            >
+              <span className="text-[11px] text-blue-600 dark:text-blue-400 pr-1">
+                {selectedObject.tag}
+              </span>
+              <button
+                type="button"
+                onClick={() => onStartPickLeader(selectedObject)}
+                className="px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold flex items-center gap-1 transition-colors"
+                title="Haz clic en el plano para señalar el punto real de instalación"
+              >
+                <Crosshair className="w-3 h-3" />
+                <span>
+                  {selectedObject.leaderTarget ? 'Cambiar punto real' : 'Vincular punto real'}
+                </span>
+              </button>
+              {selectedObject.leaderTarget && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onToggleLeaderArrow(selectedObject)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition-colors ${
+                      darkMode
+                        ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                        : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+                    }`}
+                    title="Alternar entre Flecha o Línea con punto"
+                  >
+                    <ArrowUpRight className="w-3 h-3" />
+                    <span>{selectedObject.leaderArrow !== false ? 'Flecha' : 'Línea'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onClearLeader(selectedObject)}
+                    className="p-1 rounded-lg text-rose-600 hover:bg-rose-500/15 transition-colors"
+                    title="Quitar línea de vínculo"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
       </div>
 
       {/* Botón flotante para abrir el inspector derecho */}
@@ -421,8 +545,8 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
                   />
                   <text
                     x="14"
-                    y={mod.subtitle?.trim() ? '19' : '21'}
-                    fontSize="14"
+                    y={mod.subtitle?.trim() ? '24' : '25'}
+                    fontSize="18"
                     fontWeight="800"
                     fill={darkMode ? '#f8fafc' : '#0f172a'}
                   >
@@ -431,9 +555,9 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
                   {mod.subtitle?.trim() && (
                     <text
                       x="14"
-                      y="34"
-                      fontSize="10.5"
-                      fontWeight="600"
+                      y="48"
+                      fontSize="18"
+                      fontWeight="700"
                       fill={darkMode ? '#94a3b8' : '#475569'}
                     >
                       {mod.subtitle}
@@ -467,40 +591,43 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
                 strokeWidth="4"
                 strokeDasharray="10 6"
               />
-              {showTrunkLabel && (
-                <g
-                  transform={`translate(${trunkCoords.midX}, ${trunkCoords.midY - 14})`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTrunkSelect(false);
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    onTrunkSelect(true);
-                  }}
-                  className="cursor-pointer"
-                >
-                  <rect
-                    x="-74"
-                    y="-13"
-                    width="148"
-                    height="22"
-                    rx="8"
-                    fill={darkMode ? '#0f172a' : '#ffffff'}
-                    stroke="#0284c7"
-                    strokeWidth="1.5"
-                  />
-                  <text
-                    textAnchor="middle"
-                    y="2"
-                    fontSize="10.5"
-                    fontWeight="800"
-                    fill={darkMode ? '#38bdf8' : '#0369a1'}
+              {showTrunkLabel && (() => {
+                const trunkBadgeW = Math.max(156, (trunkLabel || '').length * 6.8 + 24);
+                return (
+                  <g
+                    transform={`translate(${trunkCoords.midX}, ${trunkCoords.midY - 14})`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTrunkSelect(false);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onTrunkSelect(true);
+                    }}
+                    className="cursor-pointer"
                   >
-                    {trunkLabel}
-                  </text>
-                </g>
-              )}
+                    <rect
+                      x={-trunkBadgeW / 2}
+                      y="-13"
+                      width={trunkBadgeW}
+                      height="22"
+                      rx="8"
+                      fill={darkMode ? '#0f172a' : '#ffffff'}
+                      stroke="#0284c7"
+                      strokeWidth="1.5"
+                    />
+                    <text
+                      textAnchor="middle"
+                      y="2"
+                      fontSize="10.5"
+                      fontWeight="800"
+                      fill={darkMode ? '#38bdf8' : '#0369a1'}
+                    >
+                      {trunkLabel}
+                    </text>
+                  </g>
+                );
+              })()}
             </g>
           )}
 
@@ -803,6 +930,162 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
             );
           })}
 
+          {/* Líneas / Flechas de vínculo a punto real de instalación (ej. Enchufes fuera de módulo) */}
+          <g data-pdf-layer="object-leaders">
+            {filteredObjects.map((obj) => {
+              const target = obj.leaderTarget;
+              if (!target) return null;
+              const ox = Number(obj.x) || 0;
+              const oy = Number(obj.y) || 0;
+              const tx = Number(target.x) || 0;
+              const ty = Number(target.y) || 0;
+              const dist = Math.hypot(tx - ox, ty - oy);
+              if (dist < 4) return null;
+
+              const ux = (tx - ox) / dist;
+              const uy = (ty - oy) / dist;
+              const startOffset = Math.min(18, dist * 0.4);
+              const sx = ox + ux * startOffset;
+              const sy = oy + uy * startOffset;
+
+              const strokeColor =
+                (obj.customColor && obj.customColor.trim()) ||
+                phaseConfigs[obj.phase]?.color ||
+                '#2563eb';
+              const isArrow = obj.leaderArrow !== false;
+              const isDashed = obj.leaderStyle === 'dashed';
+              const arrowLen = Math.min(11, dist * 0.45);
+              const arrowHalfW = 4.6;
+              const lineEndX = isArrow ? tx - ux * (arrowLen * 0.85) : tx;
+              const lineEndY = isArrow ? ty - uy * (arrowLen * 0.85) : ty;
+              const baseX = tx - ux * arrowLen;
+              const baseY = ty - uy * arrowLen;
+              const p1x = baseX + -uy * arrowHalfW;
+              const p1y = baseY + ux * arrowHalfW;
+              const p2x = baseX - -uy * arrowHalfW;
+              const p2y = baseY - ux * arrowHalfW;
+              const isSel = selectedKind === 'object' && selectedId === obj.id;
+
+              return (
+                <g key={`leader-${obj.id}`}>
+                  <line
+                    x1={sx}
+                    y1={sy}
+                    x2={lineEndX}
+                    y2={lineEndY}
+                    stroke={darkMode ? '#0f172a' : '#ffffff'}
+                    strokeWidth="4.2"
+                    strokeLinecap="round"
+                    opacity="0.72"
+                    pointerEvents="none"
+                  />
+                  <line
+                    x1={sx}
+                    y1={sy}
+                    x2={lineEndX}
+                    y2={lineEndY}
+                    stroke={strokeColor}
+                    strokeWidth="2.2"
+                    strokeDasharray={isDashed ? '6 4' : undefined}
+                    strokeLinecap="round"
+                    pointerEvents="none"
+                  />
+                  {isArrow ? (
+                    <polygon
+                      points={`${tx},${ty} ${p1x},${p1y} ${p2x},${p2y}`}
+                      fill={strokeColor}
+                      stroke={darkMode ? '#0f172a' : '#ffffff'}
+                      strokeWidth="0.9"
+                      strokeLinejoin="round"
+                      pointerEvents="none"
+                    />
+                  ) : (
+                    <circle
+                      cx={tx}
+                      cy={ty}
+                      r="4.2"
+                      fill={strokeColor}
+                      stroke={darkMode ? '#0f172a' : '#ffffff'}
+                      strokeWidth="1.5"
+                      pointerEvents="none"
+                    />
+                  )}
+                  {isSel && activeTool === 'select' && (
+                    <g
+                      transform={`translate(${tx}, ${ty})`}
+                      onMouseDown={(e) => onLeaderHandleMouseDown(e, obj)}
+                      onTouchStart={(e) => onLeaderHandleTouchStart(e, obj)}
+                      className="cursor-move"
+                    >
+                      <title>Arrastra para mover el punto real de instalación</title>
+                      <circle r="15" fill="transparent" />
+                      <circle
+                        r="8.5"
+                        fill="rgba(245, 158, 11, 0.18)"
+                        stroke="#f59e0b"
+                        strokeWidth="1.8"
+                        strokeDasharray="3 2"
+                      />
+                    </g>
+                  )}
+                </g>
+              );
+            })}
+
+            {/* Previsualización en vivo mientras se señala el punto real */}
+            {activeTool === 'pick_leader' &&
+              linkingObject &&
+              cursorSvgPos &&
+              (() => {
+                const ox = Number(linkingObject.x) || 0;
+                const oy = Number(linkingObject.y) || 0;
+                const tx = Number(cursorSvgPos.x) || 0;
+                const ty = Number(cursorSvgPos.y) || 0;
+                const dist = Math.hypot(tx - ox, ty - oy);
+                if (dist < 4) return null;
+                const ux = (tx - ox) / dist;
+                const uy = (ty - oy) / dist;
+                const sx = ox + ux * Math.min(18, dist * 0.4);
+                const sy = oy + uy * Math.min(18, dist * 0.4);
+                const arrowLen = Math.min(11, dist * 0.45);
+                const arrowHalfW = 4.6;
+                const baseX = tx - ux * arrowLen;
+                const baseY = ty - uy * arrowLen;
+                const p1x = baseX + -uy * arrowHalfW;
+                const p1y = baseY + ux * arrowHalfW;
+                const p2x = baseX - -uy * arrowHalfW;
+                const p2y = baseY - ux * arrowHalfW;
+                const col =
+                  (linkingObject.customColor && linkingObject.customColor.trim()) ||
+                  phaseConfigs[linkingObject.phase]?.color ||
+                  '#2563eb';
+                return (
+                  <g pointerEvents="none">
+                    <line
+                      x1={sx}
+                      y1={sy}
+                      x2={tx - ux * (arrowLen * 0.85)}
+                      y2={ty - uy * (arrowLen * 0.85)}
+                      stroke={col}
+                      strokeWidth="2.4"
+                      strokeDasharray="6 4"
+                      strokeLinecap="round"
+                    />
+                    <polygon points={`${tx},${ty} ${p1x},${p1y} ${p2x},${p2y}`} fill={col} />
+                    <circle
+                      cx={tx}
+                      cy={ty}
+                      r="7"
+                      fill="none"
+                      stroke="#f59e0b"
+                      strokeWidth="1.6"
+                      strokeDasharray="3 2"
+                    />
+                  </g>
+                );
+              })()}
+          </g>
+
           {/* Equipos Eléctricos y Luminarias */}
           {filteredObjects.map((obj) => {
             const isSel = selectedKind === 'object' && selectedId === obj.id;
@@ -819,7 +1102,9 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
                 onTouchStart={(e) => onObjectTouchStart(e, obj)}
                 onMouseEnter={() => onHoverObject(obj)}
                 onMouseLeave={() => onHoverObject(null)}
-                className="cursor-move"
+                className={
+                  lockProjectors && obj.type === 'proyector_led' ? 'cursor-pointer' : 'cursor-move'
+                }
               >
                 <SymbolGraphic
                   obj={obj}
@@ -843,19 +1128,51 @@ export const PlanCanvas: React.FC<PlanCanvasProps> = ({
               : 'bg-white/95 border-slate-200 text-slate-800'
           }`}
         >
-          <button onClick={onZoomOut} className="p-1 hover:text-sky-500" title="Alejar">
+          <button
+            type="button"
+            onClick={onZoomOut}
+            disabled={lockZoom}
+            className={`p-1 ${lockZoom ? 'opacity-40 cursor-not-allowed' : 'hover:text-sky-500'}`}
+            title={lockZoom ? 'Zoom bloqueado' : 'Alejar'}
+          >
             <ZoomOut className="w-4 h-4" />
           </button>
           <span className="px-1.5">{Math.round(zoom * 100)}%</span>
-          <button onClick={onZoomIn} className="p-1 hover:text-sky-500" title="Acercar">
+          <button
+            type="button"
+            onClick={onZoomIn}
+            disabled={lockZoom}
+            className={`p-1 ${lockZoom ? 'opacity-40 cursor-not-allowed' : 'hover:text-sky-500'}`}
+            title={lockZoom ? 'Zoom bloqueado' : 'Acercar'}
+          >
             <ZoomIn className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={onResetView}
             className="p-1 hover:text-sky-500 border-l border-slate-200 dark:border-slate-700 pl-1.5"
-            title="Centrar Plano"
+            title={lockZoom ? 'Centrar Plano (mantiene zoom fijo)' : 'Centrar Plano'}
           >
             <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleLockZoom}
+            className={`ml-1 px-2 py-1 rounded-lg flex items-center gap-1 text-[11px] font-extrabold transition-colors ${
+              lockZoom
+                ? 'bg-amber-500 text-slate-950'
+                : darkMode
+                ? 'bg-slate-800 text-slate-300 hover:text-sky-400'
+                : 'bg-slate-100 text-slate-700 hover:text-sky-600'
+            }`}
+            title={
+              lockZoom
+                ? 'Zoom fijado (clic para desbloquear)'
+                : 'Fijar / bloquear el zoom del plano'
+            }
+          >
+            {lockZoom ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+            <span>{lockZoom ? 'Zoom Fijo' : 'Fijar Zoom'}</span>
           </button>
         </div>
       </div>

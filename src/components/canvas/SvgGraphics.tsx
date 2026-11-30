@@ -92,6 +92,38 @@ export const TableroMiniIcon: React.FC<TableroMiniIconProps> = ({
   </svg>
 );
 
+export const EnchufeMiniIcon: React.FC<TableroMiniIconProps> = ({
+  effectiveColor,
+  statusColor,
+  rotation = 0,
+  flipX = false,
+  flipY = false,
+  darkMode,
+}) => (
+  <svg viewBox="-21 -21 42 42" className="w-5 h-5 shrink-0" aria-hidden="true">
+    <g transform={`scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1}) rotate(${rotation || 0})`}>
+      <circle
+        r="17"
+        fill={darkMode ? '#0f172a' : '#ffffff'}
+        stroke={effectiveColor}
+        strokeWidth="2.6"
+      />
+      <rect x="-8" y="-8" width="16" height="16" rx="4" fill={effectiveColor} />
+      <circle cx="-3.5" cy="-1.5" r="1.6" fill="#ffffff" />
+      <circle cx="3.5" cy="-1.5" r="1.6" fill="#ffffff" />
+      <rect x="-1.2" y="2.5" width="2.4" height="3.2" rx="0.6" fill="#fde047" />
+    </g>
+    <circle
+      cx="13"
+      cy="-13"
+      r="4.8"
+      fill={statusColor}
+      stroke={darkMode ? '#0f172a' : '#ffffff'}
+      strokeWidth="1.6"
+    />
+  </svg>
+);
+
 interface Basic32ColorGridProps {
   selectedHex?: string;
   onSelectHex: (hex: string) => void;
@@ -270,6 +302,53 @@ export const PalettePreviewIcon: React.FC<{ iconName: string; colorOverride?: st
       return <Cpu className="w-4 h-4" style={{ color: colorOverride || '#06b6d4' }} />;
     case 'camera':
       return <Camera className="w-4 h-4" style={{ color: colorOverride || '#06b6d4' }} />;
+    case 'ponton':
+      return (
+        <svg viewBox="0 0 32 32" className="w-6 h-6">
+          <polygon
+            points="1.5,9 22.5,9 30,13 30,19 22.5,23 1.5,23"
+            fill="#8ea0b5"
+            stroke={colorOverride || '#475569'}
+            strokeWidth="1.1"
+            strokeLinejoin="round"
+          />
+          <rect x="2" y="9.5" width="1.2" height="1.2" fill="#111827" />
+          <rect x="2" y="21.3" width="1.2" height="1.2" fill="#111827" />
+          <rect x="21" y="9.5" width="1.2" height="1.2" fill="#111827" />
+          <rect x="21" y="21.3" width="1.2" height="1.2" fill="#111827" />
+          <rect
+            x="2.8"
+            y="10.8"
+            width="19.8"
+            height="10.4"
+            fill="#84cc16"
+            stroke="#4d7c0f"
+            strokeWidth="0.7"
+          />
+          <rect
+            x="3.7"
+            y="11.8"
+            width="7.4"
+            height="8.4"
+            rx="1"
+            fill="#2c3748"
+            stroke="#1e293b"
+            strokeWidth="0.7"
+          />
+          <rect x="9.3" y="12.6" width="1" height="2" rx="0.3" fill="#7dd3fc" />
+          <rect x="9.3" y="17.4" width="1" height="2" rx="0.3" fill="#7dd3fc" />
+          <rect x="13" y="12.1" width="3.4" height="3.4" rx="0.6" fill="#0ea5e9" stroke="#0369a1" strokeWidth="0.5" />
+          <rect x="14.1" y="13.2" width="1.2" height="1.2" fill="#e0f2fe" />
+          <rect x="17.6" y="12.1" width="3.4" height="3.4" rx="0.6" fill="#0ea5e9" stroke="#0369a1" strokeWidth="0.5" />
+          <rect x="18.7" y="13.2" width="1.2" height="1.2" fill="#e0f2fe" />
+          <rect x="13" y="16.5" width="3.4" height="3.4" rx="0.6" fill="#0ea5e9" stroke="#0369a1" strokeWidth="0.5" />
+          <rect x="14.1" y="17.6" width="1.2" height="1.2" fill="#e0f2fe" />
+          <rect x="17.6" y="16.5" width="3.4" height="3.4" rx="0.6" fill="#0ea5e9" stroke="#0369a1" strokeWidth="0.5" />
+          <rect x="18.7" y="17.6" width="1.2" height="1.2" fill="#e0f2fe" />
+          <rect x="28.8" y="14.3" width="2.2" height="3.4" fill="#dc2626" />
+          <rect x="29.3" y="14.8" width="1.2" height="2.4" fill="#ef4444" />
+        </svg>
+      );
     default:
       return <Compass className="w-4 h-4" style={{ color: colorOverride || '#10b981' }} />;
   }
@@ -463,8 +542,9 @@ export const SymbolGraphic: React.FC<SymbolGraphicProps> = ({
 
   return (
     <g>
-      {isSelected && (
+      {isSelected && obj.type !== 'ponton' && (
         <circle
+          data-pdf-selection-ring="true"
           r="24"
           fill="none"
           stroke="#0284c7"
@@ -661,6 +741,109 @@ export const SymbolGraphic: React.FC<SymbolGraphicProps> = ({
               ))
             )}
           </g>
+        ) : obj.type === 'ponton' ? (
+          <g>
+            {isSelected && (
+              <rect
+                data-pdf-selection-ring="true"
+                x="-46"
+                y="-22"
+                width="93"
+                height="44"
+                rx="5"
+                fill="none"
+                stroke="#0284c7"
+                strokeWidth="2"
+                strokeDasharray="4 3"
+              />
+            )}
+            {/* Casco exterior del pontón */}
+            <polygon
+              points="-42,-18 29,-18 42,-7 42,7 29,18 -42,18"
+              fill="#8ea0b5"
+              stroke={obj.customColor && obj.customColor.trim() ? obj.customColor.trim() : '#475569'}
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+            />
+            {/* Bitas de amarre en las 4 esquinas */}
+            <rect x="-40.2" y="-16.2" width="2.4" height="2.4" fill="#111827" />
+            <rect x="-40.2" y="13.8" width="2.4" height="2.4" fill="#111827" />
+            <rect x="27.2" y="-16.2" width="2.4" height="2.4" fill="#111827" />
+            <rect x="27.2" y="13.8" width="2.4" height="2.4" fill="#111827" />
+            {/* Cubierta verde central */}
+            <rect
+              x="-38.5"
+              y="-14.2"
+              width="69"
+              height="28.4"
+              fill="#84cc16"
+              stroke="#4d7c0f"
+              strokeWidth="1.1"
+            />
+            {/* Caseta / Sala de control izquierda */}
+            <rect
+              x="-35.8"
+              y="-11.6"
+              width="24.2"
+              height="23.2"
+              rx="2.4"
+              fill="#2c3748"
+              stroke="#1e293b"
+              strokeWidth="1.5"
+            />
+            <rect
+              x="-31.6"
+              y="-6.4"
+              width="14.2"
+              height="12.8"
+              fill="#334155"
+              stroke="#1e293b"
+              strokeWidth="1.2"
+            />
+            <rect x="-15.4" y="-8.8" width="2.5" height="5.4" rx="0.6" fill="#7dd3fc" />
+            <rect x="-15.4" y="3.4" width="2.5" height="5.4" rx="0.6" fill="#7dd3fc" />
+            {/* 4 Silos / Escotillas azules */}
+            {[
+              { x: -2.2, y: -11.3 },
+              { x: 12.6, y: -11.3 },
+              { x: -2.2, y: 2.1 },
+              { x: 12.6, y: 2.1 },
+            ].map((silo, sIdx) => (
+              <g key={sIdx}>
+                <rect
+                  x={silo.x}
+                  y={silo.y}
+                  width="9.2"
+                  height="9.2"
+                  rx="1.5"
+                  fill="#0ea5e9"
+                  stroke="#0369a1"
+                  strokeWidth="1.1"
+                />
+                <rect
+                  x={silo.x + 3.2}
+                  y={silo.y + 3.2}
+                  width="2.8"
+                  height="2.8"
+                  fill="#e0f2fe"
+                />
+              </g>
+            ))}
+            {/* Eje central longitudinal */}
+            <line
+              x1="-44"
+              y1="0"
+              x2="44"
+              y2="0"
+              stroke="#1e293b"
+              strokeWidth="0.9"
+              strokeDasharray="3 2.5"
+              strokeOpacity="0.6"
+            />
+            {/* Terminal / Conector rojo en proa */}
+            <rect x="39.2" y="-3.4" width="4.2" height="6.8" fill="#dc2626" />
+            <rect x="40.2" y="-2.3" width="2.2" height="4.6" fill="#ef4444" />
+          </g>
         ) : (
           <>
             <circle
@@ -729,8 +912,8 @@ export const SymbolGraphic: React.FC<SymbolGraphicProps> = ({
       </g>
 
       <circle
-        cx="13"
-        cy="-13"
+        cx={obj.type === 'ponton' ? 32 : 13}
+        cy={obj.type === 'ponton' ? -18 : -13}
         r="5"
         fill={statusColor}
         stroke={darkMode ? '#0f172a' : '#ffffff'}
@@ -738,7 +921,7 @@ export const SymbolGraphic: React.FC<SymbolGraphicProps> = ({
       />
 
       {showLabels && (
-        <g data-pdf-label="true" transform="translate(0, 26)">
+        <g data-pdf-label="true" transform={`translate(0, ${obj.type === 'ponton' ? 28 : 26})`}>
           <rect
             x="-34"
             y="-8"
