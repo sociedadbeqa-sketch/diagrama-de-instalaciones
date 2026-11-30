@@ -1,0 +1,28 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Solo quienes figuran en usuarios_autorizados/{uid} pueden operar.
+    function autorizado() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/usuarios_autorizados/$(request.auth.uid));
+    }
+
+    // Cada usuario solo puede consultar su propio registro (para saber si está autorizado).
+    // Nadie puede escribirlo desde la app: el administrador lo gestiona en la consola de Firebase.
+    match /usuarios_autorizados/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Planos del centro de engorda
+    match /artifacts/{appId}/public/data/planos_centro_engorda/{planoId} {
+      allow read, write: if autorizado();
+    }
+
+    // Todo lo demás, bloqueado
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
