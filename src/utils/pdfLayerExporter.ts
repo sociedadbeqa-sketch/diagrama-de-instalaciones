@@ -12,7 +12,11 @@ import {
   rgb,
 } from 'pdf-lib';
 import { HOLGURA_FOOTNOTE_TEXT } from '../config/constants';
-import { getModuleHeaderDimensions } from './geometryAndMetrics';
+import type { LightsAndSocketsPowerSummary } from '../types/plan';
+import {
+  buildLightsAndSocketsPowerSummary,
+  getModuleHeaderDimensions,
+} from './geometryAndMetrics';
 
 interface PhaseConfigEntry {
   label: string;
@@ -48,6 +52,7 @@ export interface ExportPdfWithLayersParams {
   modules: any[];
   moduleBoundsMap: Record<string, any>;
   summarizedEquipment: any[];
+  lightsAndSocketsPower?: LightsAndSocketsPowerSummary;
   phaseConfigs?: Record<string, { label: string; color?: string }>;
   conduitPhaseConfig: Record<string, PhaseConfigEntry>;
   typeGenericLabels: Record<string, string>;
@@ -159,6 +164,28 @@ function wrapPdfText(
   }
   if (current) lines.push(current);
   return lines.length > 0 ? lines : [''];
+}
+
+function wrapPdfMultilineText(
+  text: string,
+  font: any,
+  fontSize: number,
+  maxWidth: number
+): string[] {
+  const normalized = String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rawParagraphs = normalized.split('\n');
+  const lines: string[] = [];
+  for (const para of rawParagraphs) {
+    const cleaned = toPdfText(para);
+    if (!cleaned) {
+      lines.push('');
+    } else {
+      lines.push(...wrapPdfText(cleaned, font, fontSize, maxWidth));
+    }
+  }
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
 }
 
 async function dataUrlToPngBytes(dataUrl: string): Promise<Uint8Array | null> {
@@ -352,6 +379,78 @@ function drawTableroVectorIcon(
   });
 }
 
+function drawEnchufeVectorIcon(
+  page: PDFPage,
+  centerX: number,
+  centerY: number,
+  tb: {
+    effectiveColor?: string;
+    statusColor?: string;
+    rotation?: number;
+    flipX?: boolean;
+    flipY?: boolean;
+  }
+) {
+  const mainColor = hexToRgbColor(tb.effectiveColor || '#2563eb');
+  const statusColor = hexToRgbColor(tb.statusColor || '#10b981');
+  const r = 6.2;
+
+  page.drawCircle({
+    x: centerX,
+    y: centerY,
+    size: r,
+    color: rgb(1, 1, 1),
+    borderColor: mainColor,
+    borderWidth: 1.1,
+  });
+
+  const boxSize = 5.6;
+  page.drawRectangle({
+    x: centerX - boxSize / 2,
+    y: centerY - boxSize / 2,
+    width: boxSize,
+    height: boxSize,
+    color: mainColor,
+  });
+
+  const sx = tb.flipX ? -1 : 1;
+  const sy = tb.flipY ? -1 : 1;
+  const rad = ((Number(tb.rotation) || 0) * Math.PI) / 180;
+  const tx = (x: number, y: number) => {
+    const px = x * sx;
+    const py = y * sy;
+    const rx = px * Math.cos(rad) - py * Math.sin(rad);
+    const ry = px * Math.sin(rad) + py * Math.cos(rad);
+    return { x: centerX + rx * 0.36, y: centerY - ry * 0.36 };
+  };
+
+  // Two white plug holes
+  const holeLeft = tx(-3.5, -1.5);
+  const holeRight = tx(3.5, -1.5);
+  page.drawCircle({ x: holeLeft.x, y: holeLeft.y, size: 0.72, color: rgb(1, 1, 1) });
+  page.drawCircle({ x: holeRight.x, y: holeRight.y, size: 0.72, color: rgb(1, 1, 1) });
+
+  // Yellow ground pin
+  const gTop = tx(0, 1.8);
+  const gBot = tx(0, 5.4);
+  page.drawLine({
+    start: gTop,
+    end: gBot,
+    thickness: 1.1,
+    color: hexToRgbColor('#fde047'),
+  });
+
+  // Status dot top-right
+  page.drawCircle({
+    x: centerX + 4.8,
+    y: centerY + 4.8,
+    size: 1.8,
+    color: statusColor,
+    borderColor: rgb(1, 1, 1),
+    borderWidth: 0.6,
+  });
+}
+
 export async function buildPdfWithLayersBytes(
   params: ExportPdfWithLayersParams
 ): Promise<Uint8Array> {
@@ -408,10 +507,18 @@ export async function buildPdfWithLayersBytes(
   }
 
   if (objects.length > 0) {
-    minX = Math.min(minX, ...objects.map((o) => Number(o.x || 0) - 65));
-    minY = Math.min(minY, ...objects.map((o) => Number(o.y || 0) - 55));
-    maxX = Math.max(maxX, ...objects.map((o) => Number(o.x || 0) + 65));
-    maxY = Math.max(maxY, ...objects.map((o) => Number(o.y || 0) + 65));
+    objects.forEach((o) => {
+      minX = Math.min(minX, Number(o.x || 0) - 65);
+      minY = Math.min(minY, Number(o.y || 0) - 55);
+      maxX = Math.max(maxX, Number(o.x || 0) + 65);
+      maxY = Math.max(maxY, Number(o.y || 0) + 65);
+      if (o.leaderTarget) {
+        minX = Math.min(minX, Number(o.leaderTarget.x || 0) - 35);
+        minY = Math.min(minY, Number(o.leaderTarget.y || 0) - 35);
+        maxX = Math.max(maxX, Number(o.leaderTarget.x || 0) + 35);
+        maxY = Math.max(maxY, Number(o.leaderTarget.y || 0) + 35);
+      }
+    });
   }
 
   conduits.forEach((c) => {
@@ -444,6 +551,10 @@ export async function buildPdfWithLayersBytes(
     spriteKey: string;
     labelText: string | null;
     labelStroke: string;
+    strokeColor: string;
+    leaderTarget: { x: number; y: number } | null;
+    leaderArrow: boolean;
+    leaderStyle: 'solid' | 'dashed';
   }
 
   interface EquipmentLayerSpec {
@@ -520,6 +631,7 @@ export async function buildPdfWithLayersBytes(
     const iconClone = el.cloneNode(true) as Element;
     iconClone.querySelectorAll('[data-pdf-label="true"]').forEach((n) => n.remove());
     // Quitar anillo de selección si el equipo estaba seleccionado al exportar
+    iconClone.querySelectorAll('[data-pdf-selection-ring="true"]').forEach((n) => n.remove());
     const firstChild = iconClone.firstElementChild;
     if (
       firstChild &&
@@ -547,7 +659,31 @@ export async function buildPdfWithLayersBytes(
       });
     }
 
-    return { x, y, spriteKey, labelText, labelStroke };
+    const strokeColor =
+      (objData?.customColor && String(objData.customColor).trim()) ||
+      phaseConfigs?.[objData?.phase]?.color ||
+      '#2563eb';
+    const leaderTarget =
+      objData?.leaderTarget &&
+      Number.isFinite(Number(objData.leaderTarget.x)) &&
+      Number.isFinite(Number(objData.leaderTarget.y))
+        ? { x: Number(objData.leaderTarget.x), y: Number(objData.leaderTarget.y) }
+        : null;
+    const leaderArrow = objData?.leaderArrow !== false;
+    const leaderStyle: 'solid' | 'dashed' =
+      objData?.leaderStyle === 'dashed' ? 'dashed' : 'solid';
+
+    return {
+      x,
+      y,
+      spriteKey,
+      labelText,
+      labelStroke,
+      strokeColor,
+      leaderTarget,
+      leaderArrow,
+      leaderStyle,
+    };
   };
 
   const normalizeBrand = (el: Element) =>
@@ -758,7 +894,7 @@ export async function buildPdfWithLayersBytes(
   });
 
   if (trunkSpec) {
-    registerOcg('trunk', 'Troncal Submarina', 'extras');
+    registerOcg('trunk', 'Plansa Módulo a Módulo', 'extras');
   }
 
   if (annotationItems.length > 0) {
@@ -1031,36 +1167,23 @@ export async function buildPdfWithLayersBytes(
   const titleAreaW = Math.max(120, metaX - logoEndX - 10);
   const titleCenterX = logoEndX + titleAreaW / 2;
   const eyebrowTxt = 'LÁMINA TÉCNICA DE INFRAESTRUCTURA ELÉCTRICA';
-  const eyebrowW = fontBold.widthOfTextAtSize(eyebrowTxt, 6.2);
+  const eyebrowW = fontBold.widthOfTextAtSize(eyebrowTxt, 6.4);
   page.drawText(eyebrowTxt, {
     x: titleCenterX - eyebrowW / 2,
-    y: headerBottomY + 27.5,
-    size: 6.2,
+    y: headerBottomY + 25.5,
+    size: 6.4,
     font: fontBold,
     color: accentBlue,
   });
 
   const mainTitleTxt = 'DISTRIBUCIÓN DE EQUIPOS';
-  const mainTitleW = fontBold.widthOfTextAtSize(mainTitleTxt, 14.5);
+  const mainTitleW = fontBold.widthOfTextAtSize(mainTitleTxt, 15.5);
   page.drawText(mainTitleTxt, {
     x: titleCenterX - mainTitleW / 2,
-    y: headerBottomY + 14.5,
-    size: 14.5,
+    y: headerBottomY + 9.5,
+    size: 15.5,
     font: fontBold,
     color: slateDark,
-  });
-
-  const subTitleTxt = toPdfText(
-    companyInfo.centerName || companyInfo.companyName || 'SERVICIOS BEQA SPA'
-  );
-  const wrappedSub = wrapPdfText(subTitleTxt, fontRegular, 7.2, titleAreaW)[0];
-  const subW = fontRegular.widthOfTextAtSize(wrappedSub, 7.2);
-  page.drawText(wrappedSub, {
-    x: titleCenterX - subW / 2,
-    y: headerBottomY + 5,
-    size: 7.2,
-    font: fontRegular,
-    color: hexToRgbColor('#475569'),
   });
 
   cursorY = headerBottomY - 6;
@@ -1123,21 +1246,21 @@ export async function buildPdfWithLayersBytes(
     });
 
     const modNameTxt = toPdfText(mod.name || '');
-    const modNameSize = Math.max(4.5, 14 * s);
+    const modHeaderFontSize = Math.max(5.5, 18 * s);
     const hasSub = Boolean(mod.subtitle && String(mod.subtitle).trim());
     page.drawText(modNameTxt, {
       x: toPdfX(headerX + 14),
-      y: toPdfY(headerY + (hasSub ? 19 : 21)),
-      size: modNameSize,
+      y: toPdfY(headerY + (hasSub ? 24 : 25)),
+      size: modHeaderFontSize,
       font: fontBold,
       color: darkMode ? hexToRgbColor('#f8fafc') : slateDark,
     });
     if (hasSub) {
       page.drawText(toPdfText(mod.subtitle), {
         x: toPdfX(headerX + 14),
-        y: toPdfY(headerY + 34),
-        size: Math.max(3.8, 10.5 * s),
-        font: fontRegular,
+        y: toPdfY(headerY + 48),
+        size: modHeaderFontSize,
+        font: fontBold,
         color: darkMode ? hexToRgbColor('#94a3b8') : hexToRgbColor('#475569'),
       });
     }
@@ -1393,6 +1516,76 @@ export async function buildPdfWithLayersBytes(
       ])
     );
 
+    // Primero dibujar líneas/flechas de vínculo al punto real (quedan debajo del ícono y dentro de su misma capa OCG)
+    for (const item of layer.items) {
+      if (!item.leaderTarget) continue;
+      const ox = item.x;
+      const oy = item.y;
+      const tx = item.leaderTarget.x;
+      const ty = item.leaderTarget.y;
+      const dist = Math.hypot(tx - ox, ty - oy);
+      if (dist < 4) continue;
+
+      const ux = (tx - ox) / dist;
+      const uy = (ty - oy) / dist;
+      const startOffset = Math.min(18, dist * 0.4);
+      const sx = ox + ux * startOffset;
+      const sy = oy + uy * startOffset;
+
+      const lineCol = hexToRgbColor(item.strokeColor);
+      const haloCol = darkMode ? hexToRgbColor('#0f172a') : rgb(1, 1, 1);
+      const arrowLen = Math.min(11, dist * 0.45);
+      const arrowHalfW = 4.6;
+      const endX = item.leaderArrow ? tx - ux * (arrowLen * 0.85) : tx;
+      const endY = item.leaderArrow ? ty - uy * (arrowLen * 0.85) : ty;
+      const dashArr =
+        item.leaderStyle === 'dashed' ? parsePdfDashArray('6 4', s, 0.9) : undefined;
+
+      page.drawLine({
+        start: { x: toPdfX(sx), y: toPdfY(sy) },
+        end: { x: toPdfX(endX), y: toPdfY(endY) },
+        thickness: Math.max(1.2, 4.2 * s),
+        color: haloCol,
+        opacity: 0.72,
+        lineCap: LineCapStyle.Round,
+      });
+
+      page.drawLine({
+        start: { x: toPdfX(sx), y: toPdfY(sy) },
+        end: { x: toPdfX(endX), y: toPdfY(endY) },
+        thickness: Math.max(0.75, 2.2 * s),
+        color: lineCol,
+        lineCap: LineCapStyle.Round,
+        ...(dashArr ? { dashArray: dashArr } : {}),
+      });
+
+      if (item.leaderArrow) {
+        const b1x = (-ux * arrowLen + -uy * arrowHalfW) * s;
+        const b1y = (-uy * arrowLen + ux * arrowHalfW) * s;
+        const b2x = (-ux * arrowLen - -uy * arrowHalfW) * s;
+        const b2y = (-uy * arrowLen - ux * arrowHalfW) * s;
+        page.drawSvgPath(
+          `M 0 0 L ${b1x.toFixed(2)} ${b1y.toFixed(2)} L ${b2x.toFixed(2)} ${b2y.toFixed(2)} Z`,
+          {
+            x: toPdfX(tx),
+            y: toPdfY(ty),
+            color: lineCol,
+            borderColor: haloCol,
+            borderWidth: Math.max(0.3, 0.9 * s),
+          }
+        );
+      } else {
+        page.drawCircle({
+          x: toPdfX(tx),
+          y: toPdfY(ty),
+          size: Math.max(1.4, 4.2 * s),
+          color: lineCol,
+          borderColor: haloCol,
+          borderWidth: Math.max(0.45, 1.5 * s),
+        });
+      }
+    }
+
     for (const item of layer.items) {
       const img = embeddedSpriteMap.get(item.spriteKey);
       if (!img) continue;
@@ -1630,8 +1823,12 @@ export async function buildPdfWithLayersBytes(
   const safeConduits = Array.isArray(conduits) ? conduits : [];
   const safeCages = Array.isArray(cages) ? cages : [];
 
+  const computedSuppliedWatts = safeObjects.reduce(
+    (acc, o) => (o.type === 'tablero' ? acc + (Number(o.power) || Number(o.watts) || 0) : acc),
+    0
+  );
   const computedTotalWatts = safeObjects.reduce(
-    (acc, o) => acc + (Number(o.power) || Number(o.watts) || 0),
+    (acc, o) => (o.type === 'tablero' ? acc : acc + (Number(o.power) || Number(o.watts) || 0)),
     0
   );
   const computedGrandTotalMeters = Number(
@@ -1658,12 +1855,12 @@ export async function buildPdfWithLayersBytes(
   });
   const installedSystems = Array.from(installedSystemsSet);
 
-  const kpiGap = 6;
-  const kpiUnitW = (CONTENT_W - kpiGap * 3) / 5;
-  const kpiW1 = kpiUnitW;
-  const kpiW2 = kpiUnitW * 2;
-  const kpiW3 = kpiUnitW;
-  const kpiW4 = kpiUnitW;
+  const kpiGap = 5;
+  const kpiW1 = 118;
+  const kpiW3 = 108;
+  const kpiW4 = 100;
+  const kpiW5 = 100;
+  const kpiW2 = Math.max(150, CONTENT_W - kpiGap * 4 - (kpiW1 + kpiW3 + kpiW4 + kpiW5));
   const kpiH = 30;
   const kpiBg = hexToRgbColor('#f1f5f9');
   const kpiBorder = hexToRgbColor('#cbd5e1');
@@ -1760,17 +1957,111 @@ export async function buildPdfWithLayersBytes(
   drawKpiBox(
     MARGIN_X + kpiW1 + kpiW2 + kpiGap * 2,
     kpiW3,
-    'Potencia Total',
-    `${(computedTotalWatts / 1000).toFixed(2)} kW`
+    'Potencia Suministrada',
+    `${(computedSuppliedWatts / 1000).toFixed(2)} kW`
   );
   drawKpiBox(
     MARGIN_X + kpiW1 + kpiW2 + kpiW3 + kpiGap * 3,
     kpiW4,
+    'Potencia Total',
+    `${(computedTotalWatts / 1000).toFixed(2)} kW`
+  );
+  drawKpiBox(
+    MARGIN_X + kpiW1 + kpiW2 + kpiW3 + kpiW4 + kpiGap * 4,
+    kpiW5,
     'Cable Canalizado',
     `${computedGrandTotalMeters} m`
   );
 
-  cursorY -= kpiH + 9;
+  cursorY -= kpiH + 5;
+
+  const resolvedLightsSockets: LightsAndSocketsPowerSummary =
+    params.lightsAndSocketsPower ||
+    buildLightsAndSocketsPowerSummary(safeObjects, safeCages, modules, moduleBoundsMap);
+
+  const hasSubModBreakdown =
+    resolvedLightsSockets.lights.byModule.length > 1 ||
+    resolvedLightsSockets.sockets.byModule.length > 1;
+  const subKpiH = hasSubModBreakdown ? 36 : 28;
+  const subKpiW = (CONTENT_W - kpiGap) / 2;
+
+  const drawSubPowerKpiBox = (
+    x: number,
+    w: number,
+    title: string,
+    summary: LightsAndSocketsPowerSummary['lights'],
+    bgHex: string,
+    borderHex: string,
+    labelHex: string
+  ) => {
+    page.drawRectangle({
+      x,
+      y: cursorY - subKpiH,
+      width: w,
+      height: subKpiH,
+      color: hexToRgbColor(bgHex),
+      borderColor: hexToRgbColor(borderHex),
+      borderWidth: 0.7,
+    });
+    page.drawText(toPdfText(title).toUpperCase(), {
+      x: x + 6,
+      y: cursorY - 9.5,
+      size: 6.2,
+      font: fontBold,
+      color: hexToRgbColor(labelHex),
+    });
+    const mainVal = toPdfText(`${summary.kw} kW`);
+    page.drawText(mainVal, {
+      x: x + 6,
+      y: cursorY - 21,
+      size: 9.2,
+      font: fontBold,
+      color: textDark,
+    });
+    const mainW = fontBold.widthOfTextAtSize(mainVal, 9.2);
+    const detailTxt = toPdfText(`(${summary.watts} W · ${summary.count} unid.)`);
+    page.drawText(detailTxt, {
+      x: x + 6 + mainW + 6,
+      y: cursorY - 20.5,
+      size: 7.2,
+      font: fontRegular,
+      color: textMuted,
+    });
+    if (summary.byModule.length > 1) {
+      const modsTxt = toPdfText(
+        summary.byModule.map((m) => `${m.moduleId}: ${m.kw} kW (${m.count})`).join(' · ')
+      );
+      const wrappedMods = wrapPdfText(modsTxt, fontRegular, 6.6, w - 12)[0] || '';
+      page.drawText(wrappedMods, {
+        x: x + 6,
+        y: cursorY - 31,
+        size: 6.6,
+        font: fontRegular,
+        color: textMuted,
+      });
+    }
+  };
+
+  drawSubPowerKpiBox(
+    MARGIN_X,
+    subKpiW,
+    'Potencia Luces (Proyectores)',
+    resolvedLightsSockets.lights,
+    '#fffbeb',
+    '#fcd34d',
+    '#92400e'
+  );
+  drawSubPowerKpiBox(
+    MARGIN_X + subKpiW + kpiGap,
+    subKpiW,
+    'Potencia Enchufes (Estimada)',
+    resolvedLightsSockets.sockets,
+    '#f0f9ff',
+    '#7dd3fc',
+    '#075985'
+  );
+
+  cursorY -= subKpiH + 9;
 
   // =========================================================================
   // HELPERS DE PAGINACIÓN Y TABLAS VECTORIALES
@@ -1963,7 +2254,11 @@ export async function buildPdfWithLayersBytes(
               : 'SIN INFORMACION';
           const isMuted = tbTag === 'SIN INFORMACION';
           const itemY = cursorY - 10 - idx * 14;
-          drawTableroVectorIcon(page, tagCellX + 10, itemY + 2, tb);
+          if (tb.symbolType === 'enchufe_220v') {
+            drawEnchufeVectorIcon(page, tagCellX + 10, itemY + 2, tb);
+          } else {
+            drawTableroVectorIcon(page, tagCellX + 10, itemY + 2, tb);
+          }
           const wrappedTag = wrapPdfText(tbTag, fontBold, 7.1, eqCols[2].width - 24)[0];
           page.drawText(wrappedTag, {
             x: tagCellX + 20,
@@ -2173,34 +2468,40 @@ export async function buildPdfWithLayersBytes(
 
     cursorY -= 9;
 
-    // Tabla 3: Total de Cable Eléctrico Utilizado en el Proyecto (Todos los Módulos)
+    // Tabla 3: Total de Cable Eléctrico Utilizado en el Proyecto (Por Cable y Módulo)
     const conductorTotalsMap = new Map<string, any>();
     safeConduits.forEach((c) => {
-      const conduitModId = resolveConduitModuleId(c, safeCages, modules);
+      const conduitModId = resolveConduitModuleId(c, safeCages, modules) || 'Sin Módulo';
       const cableName = String(c.cableSpec || '').trim().replace(/\s+/g, ' ') || 'Sin Especificar';
       const cableKey = cableName.toLowerCase();
       const metrics = calculateConduitMetrics(c);
+      const h = Number(metrics?.horizontalMeters) || 0;
+      const d = Number(metrics?.dropMeters) || 0;
+      const t = Number(metrics?.totalMeters) || 0;
 
       if (!conductorTotalsMap.has(cableKey)) {
         conductorTotalsMap.set(cableKey, {
           cableName,
           modules: new Set<string>(),
+          byModule: new Map<string, { horizontalMeters: number; dropMeters: number; totalMeters: number }>(),
           horizontalMeters: 0,
           dropMeters: 0,
           totalMeters: 0,
         });
       }
       const entry = conductorTotalsMap.get(cableKey);
-      if (conduitModId) entry.modules.add(conduitModId);
-      entry.horizontalMeters = Number(
-        (entry.horizontalMeters + (Number(metrics?.horizontalMeters) || 0)).toFixed(1)
-      );
-      entry.dropMeters = Number(
-        (entry.dropMeters + (Number(metrics?.dropMeters) || 0)).toFixed(1)
-      );
-      entry.totalMeters = Number(
-        (entry.totalMeters + (Number(metrics?.totalMeters) || 0)).toFixed(1)
-      );
+      entry.modules.add(conduitModId);
+      entry.horizontalMeters = Number((entry.horizontalMeters + h).toFixed(1));
+      entry.dropMeters = Number((entry.dropMeters + d).toFixed(1));
+      entry.totalMeters = Number((entry.totalMeters + t).toFixed(1));
+
+      if (!entry.byModule.has(conduitModId)) {
+        entry.byModule.set(conduitModId, { horizontalMeters: 0, dropMeters: 0, totalMeters: 0 });
+      }
+      const modBucket = entry.byModule.get(conduitModId)!;
+      modBucket.horizontalMeters = Number((modBucket.horizontalMeters + h).toFixed(1));
+      modBucket.dropMeters = Number((modBucket.dropMeters + d).toFixed(1));
+      modBucket.totalMeters = Number((modBucket.totalMeters + t).toFixed(1));
     });
 
     const conductorTotalsList = Array.from(conductorTotalsMap.values());
@@ -2216,7 +2517,7 @@ export async function buildPdfWithLayersBytes(
 
     const totalCols: TableCol[] = [
       { header: 'Conductor / Cable', width: 290, align: 'left' },
-      { header: 'Módulos', width: 170, align: 'left' },
+      { header: 'Módulo(s)', width: 170, align: 'left' },
       { header: 'Tramo Pasillo', width: 110, align: 'right' },
       { header: 'Holgura', superscript: '1', width: 100, align: 'right' },
       {
@@ -2227,7 +2528,7 @@ export async function buildPdfWithLayersBytes(
     ];
 
     ensureSpace(50);
-    page.drawText('TOTAL DE CABLE ELÉCTRICO UTILIZADO EN EL PROYECTO (TODOS LOS MÓDULOS)', {
+    page.drawText(toPdfText('TOTAL DE CABLE ELÉCTRICO UTILIZADO EN EL PROYECTO (POR CABLE Y MÓDULO)'), {
       x: MARGIN_X,
       y: cursorY - 8,
       size: 7.5,
@@ -2237,24 +2538,23 @@ export async function buildPdfWithLayersBytes(
     cursorY -= 12;
     drawTableHeader(totalCols);
 
-    for (const item of conductorTotalsList) {
-      const modsLabel = Array.from<string>(item.modules)
-        .sort((a, b) => {
-          const orderA = moduleOrderMap.has(a) ? moduleOrderMap.get(a)! : 999;
-          const orderB = moduleOrderMap.has(b) ? moduleOrderMap.get(b)! : 999;
-          if (orderA !== orderB) return orderA - orderB;
-          return String(a).localeCompare(String(b));
-        })
-        .join(', ');
-
-      const cableLines = wrapPdfText(item.cableName, fontBold, 7.2, totalCols[0].width - 8);
-      const modLines = wrapPdfText(modsLabel || '-', fontRegular, 7.2, totalCols[1].width - 8);
+    const drawCableSummaryRow = (
+      col0Text: string,
+      col1Text: string,
+      hMeters: number,
+      dMeters: number,
+      tMeters: number,
+      isSubtotal = false
+    ) => {
+      const cableLines = wrapPdfText(col0Text, fontBold, 7.2, totalCols[0].width - 8);
+      const modLines = wrapPdfText(col1Text || '-', isSubtotal ? fontBold : fontRegular, 7.2, totalCols[1].width - 8);
       const rowH = Math.max(16, Math.ceil(Math.max(cableLines.length, modLines.length) * 9.5) + 6);
 
       if (ensureSpace(rowH)) {
         drawTableHeader(totalCols);
       }
 
+      const rowBg = isSubtotal ? hexToRgbColor('#f8fafc') : rgb(1, 1, 1);
       let x = MARGIN_X;
       for (const c of totalCols) {
         page.drawRectangle({
@@ -2262,7 +2562,7 @@ export async function buildPdfWithLayersBytes(
           y: cursorY - rowH,
           width: c.width,
           height: rowH,
-          color: rgb(1, 1, 1),
+          color: rowBg,
           borderColor: kpiBorder,
           borderWidth: 0.5,
         });
@@ -2273,7 +2573,8 @@ export async function buildPdfWithLayersBytes(
         colIdx: number,
         lines: string[],
         font: any,
-        align: 'left' | 'right' = 'left'
+        align: 'left' | 'right' = 'left',
+        color = textDark
       ) => {
         let cellX = MARGIN_X;
         for (let i = 0; i < colIdx; i++) cellX += totalCols[i].width;
@@ -2287,18 +2588,56 @@ export async function buildPdfWithLayersBytes(
             y: cursorY - 10.5 - idx * 9.2,
             size: 7.2,
             font,
-            color: textDark,
+            color,
           });
         });
       };
 
-      drawTotalCell(0, cableLines, fontBold);
-      drawTotalCell(1, modLines, fontRegular);
-      drawTotalCell(2, [`${item.horizontalMeters} m`], fontRegular, 'right');
-      drawTotalCell(3, [`${item.dropMeters} m`], fontRegular, 'right');
-      drawTotalCell(4, [`${item.totalMeters} m`], fontBold, 'right');
+      drawTotalCell(0, cableLines, fontBold, 'left', textDark);
+      drawTotalCell(
+        1,
+        modLines,
+        fontBold,
+        'left',
+        isSubtotal ? textMuted : hexToRgbColor('#0369a1')
+      );
+      drawTotalCell(2, [`${hMeters} m`], isSubtotal ? fontBold : fontRegular, 'right');
+      drawTotalCell(3, [`${dMeters} m`], isSubtotal ? fontBold : fontRegular, 'right');
+      drawTotalCell(4, [`${tMeters} m`], fontBold, 'right');
 
       cursorY -= rowH;
+    };
+
+    for (const item of conductorTotalsList) {
+      const sortedMods = Array.from<string>(item.modules).sort((a, b) => {
+        const orderA = moduleOrderMap.has(a) ? moduleOrderMap.get(a)! : 999;
+        const orderB = moduleOrderMap.has(b) ? moduleOrderMap.get(b)! : 999;
+        if (orderA !== orderB) return orderA - orderB;
+        return String(a).localeCompare(String(b));
+      });
+
+      for (const modId of sortedMods) {
+        const modMetrics = item.byModule.get(modId)!;
+        drawCableSummaryRow(
+          item.cableName,
+          modId,
+          modMetrics.horizontalMeters,
+          modMetrics.dropMeters,
+          modMetrics.totalMeters,
+          false
+        );
+      }
+
+      if (sortedMods.length > 1) {
+        drawCableSummaryRow(
+          `Subtotal ${item.cableName}`,
+          sortedMods.join(', '),
+          item.horizontalMeters,
+          item.dropMeters,
+          item.totalMeters,
+          true
+        );
+      }
     }
 
     // Fila pie TOTAL CABLE ELÉCTRICO DEL PROYECTO
@@ -2361,53 +2700,56 @@ export async function buildPdfWithLayersBytes(
   }
 
   // =========================================================================
-  // CUADRO DE NOTA TÉCNICA EDITABLE
+  // CUADRO DE NOTA TÉCNICA EDITABLE (MULTILÍNEA CON SOPORTE DE ENTER)
   // =========================================================================
-  const cleanTechNote = toPdfText(companyInfo.technicalNote || '');
-  if (cleanTechNote) {
-    const noteLines = wrapPdfText(cleanTechNote, fontRegular, 7.6, CONTENT_W - 22);
-    const noteBoxH = Math.max(24, 14 + noteLines.length * 10);
-    ensureSpace(noteBoxH + 8);
+  const rawTechNote = String(companyInfo.technicalNote || '').trim();
+  if (rawTechNote) {
+    const noteLines = wrapPdfMultilineText(rawTechNote, fontRegular, 7.6, CONTENT_W - 22);
+    if (noteLines.length > 0) {
+      const noteBoxH = Math.max(24, 14 + noteLines.length * 10);
+      ensureSpace(noteBoxH + 8);
 
-    page.drawRectangle({
-      x: MARGIN_X,
-      y: cursorY - noteBoxH,
-      width: CONTENT_W,
-      height: noteBoxH,
-      color: hexToRgbColor('#fffbeb'),
-      borderColor: hexToRgbColor('#f59e0b'),
-      borderWidth: 0.8,
-    });
-    page.drawRectangle({
-      x: MARGIN_X,
-      y: cursorY - noteBoxH,
-      width: 3.5,
-      height: noteBoxH,
-      color: hexToRgbColor('#d97706'),
-    });
-    page.drawText(toPdfText('NOTA TÉCNICA:'), {
-      x: MARGIN_X + 10,
-      y: cursorY - 10,
-      size: 7.2,
-      font: fontBold,
-      color: hexToRgbColor('#92400e'),
-    });
-    noteLines.forEach((ln, idx) => {
-      page.drawText(ln, {
-        x: MARGIN_X + 10,
-        y: cursorY - 20 - idx * 10,
-        size: 7.6,
-        font: fontRegular,
-        color: textDark,
+      page.drawRectangle({
+        x: MARGIN_X,
+        y: cursorY - noteBoxH,
+        width: CONTENT_W,
+        height: noteBoxH,
+        color: hexToRgbColor('#fffbeb'),
+        borderColor: hexToRgbColor('#f59e0b'),
+        borderWidth: 0.8,
       });
-    });
-    cursorY -= noteBoxH + 8;
+      page.drawRectangle({
+        x: MARGIN_X,
+        y: cursorY - noteBoxH,
+        width: 3.5,
+        height: noteBoxH,
+        color: hexToRgbColor('#d97706'),
+      });
+      page.drawText(toPdfText('NOTA TÉCNICA:'), {
+        x: MARGIN_X + 10,
+        y: cursorY - 10,
+        size: 7.2,
+        font: fontBold,
+        color: hexToRgbColor('#92400e'),
+      });
+      noteLines.forEach((ln, idx) => {
+        if (!ln) return;
+        page.drawText(ln, {
+          x: MARGIN_X + 10,
+          y: cursorY - 20 - idx * 10,
+          size: 7.6,
+          font: fontRegular,
+          color: textDark,
+        });
+      });
+      cursorY -= noteBoxH + 16;
+    }
   }
 
   // =========================================================================
-  // PIE DE PÁGINA Y FIRMA
+  // PIE DE PÁGINA Y FIRMA (ESPACIO AMPLIO PARA FIRMAR Y EMPRESA CENTRADA ABAJO)
   // =========================================================================
-  const footerNeededH = companyInfo.signatureDataUrl ? 56 : 30;
+  const footerNeededH = 98;
   ensureSpace(footerNeededH);
 
   page.drawLine({
@@ -2417,33 +2759,24 @@ export async function buildPdfWithLayersBytes(
     color: kpiBorder,
   });
 
-  const footerBottomY = cursorY - 22;
-  page.drawText(toPdfText(companyInfo.companyName || 'SERVICIOS BEQA SPA'), {
-    x: MARGIN_X,
-    y: footerBottomY,
-    size: 9.5,
-    font: fontBold,
-    color: textDark,
-  });
-
-  const signW = 190;
+  const signW = 200;
   const signX = MARGIN_X + CONTENT_W - signW;
-  let signLineY = cursorY - 16;
+  let signLineY = cursorY - 46;
 
   if (companyInfo.signatureDataUrl) {
     const signBytes = await dataUrlToPngBytes(companyInfo.signatureDataUrl);
     if (signBytes) {
       try {
         const signImg = await pdfDoc.embedPng(signBytes);
-        const maxSH = 28;
-        const maxSW = 130;
+        const maxSH = 34;
+        const maxSW = 140;
         const scale = Math.min(maxSW / signImg.width, maxSH / signImg.height, 1);
         const sw = signImg.width * scale;
         const sh = signImg.height * scale;
-        signLineY = cursorY - (sh + 6);
+        signLineY = cursorY - Math.max(46, sh + 12);
         page.drawImage(signImg, {
           x: signX + (signW - sw) / 2,
-          y: signLineY + 3,
+          y: signLineY + 4,
           width: sw,
           height: sh,
         });
@@ -2464,7 +2797,7 @@ export async function buildPdfWithLayersBytes(
   const respW = fontBold.widthOfTextAtSize(respName, 8);
   page.drawText(respName, {
     x: signX + (signW - respW) / 2,
-    y: signLineY - 10,
+    y: signLineY - 11,
     size: 8,
     font: fontBold,
     color: textDark,
@@ -2475,12 +2808,22 @@ export async function buildPdfWithLayersBytes(
     const roleW = fontRegular.widthOfTextAtSize(roleTxt, 7.2);
     page.drawText(roleTxt, {
       x: signX + (signW - roleW) / 2,
-      y: signLineY - 19,
+      y: signLineY - 21,
       size: 7.2,
       font: fontRegular,
       color: textMuted,
     });
   }
+
+  const companyFooterTxt = toPdfText(companyInfo.companyName || 'SERVICIOS BEQA SPA');
+  const companyFooterW = fontBold.widthOfTextAtSize(companyFooterTxt, 9.5);
+  page.drawText(companyFooterTxt, {
+    x: MARGIN_X + (CONTENT_W - companyFooterW) / 2,
+    y: signLineY - 37,
+    size: 9.5,
+    font: fontBold,
+    color: textDark,
+  });
 
   return await pdfDoc.save();
 }

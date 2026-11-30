@@ -12,11 +12,13 @@ import type {
   Conduit,
   ConduitMetrics,
   EquipmentSummaryEntry,
+  LightsAndSocketsPowerSummary,
   ModuleBounds,
   ModuleConfig,
   PhaseConfigEntry,
   PlanObject,
 } from '../types/plan';
+import { buildLightsAndSocketsPowerSummary } from './geometryAndMetrics';
 
 // ============================================================================
 // EXPORTACIÓN CSV (RESUMEN GENERAL Y DETALLE DE MANTENCIÓN)
@@ -50,6 +52,7 @@ export const buildInventorySummaryCsvRows = (params: {
   summarizedEquipment: EquipmentSummaryEntry[];
   conduits: Conduit[];
   cableSummaryByPhase: CablePhaseSummary[];
+  lightsAndSocketsPower?: LightsAndSocketsPowerSummary;
   phaseConfigs: Record<string, PhaseConfigEntry>;
   calculateConduitMetrics: (c: Conduit) => ConduitMetrics;
   getConduitModuleId: (c: Conduit) => string;
@@ -61,13 +64,27 @@ export const buildInventorySummaryCsvRows = (params: {
     summarizedEquipment,
     conduits,
     cableSummaryByPhase,
+    lightsAndSocketsPower,
     phaseConfigs,
     calculateConduitMetrics,
     getConduitModuleId,
   } = params;
 
   const today = new Date().toISOString().slice(0, 10);
-  const totalWatts = summarizedEquipment.reduce((sum, g) => sum + (Number(g.totalPower) || 0), 0);
+  const suppliedWatts = summarizedEquipment.reduce(
+    (sum, g) =>
+      g.tableroItems?.some((tb) => tb.symbolType === 'tablero')
+        ? sum + (Number(g.totalPower) || 0)
+        : sum,
+    0
+  );
+  const totalWatts = summarizedEquipment.reduce(
+    (sum, g) =>
+      g.tableroItems?.some((tb) => tb.symbolType === 'tablero')
+        ? sum
+        : sum + (Number(g.totalPower) || 0),
+    0
+  );
   const rows: Array<Array<unknown>> = [
     ['REPORTE DE INVENTARIO GENERAL DE EQUIPOS Y CABLEADO'],
     ['Proyecto', companyInfo.projectName || 'Sin nombre'],
@@ -75,7 +92,20 @@ export const buildInventorySummaryCsvRows = (params: {
     ['Cliente', companyInfo.clientName || 'Sin especificar'],
     ['Fecha de exportación', today],
     ['Total Equipos (unidades)', objectsCount],
+    ['Potencia Suministrada Tableros (W)', suppliedWatts],
     ['Potencia Instalada Total (W)', totalWatts],
+    ...(lightsAndSocketsPower
+      ? [
+          [
+            'Potencia Luces / Proyectores (W)',
+            `${lightsAndSocketsPower.lights.watts} W (${lightsAndSocketsPower.lights.kw} kW · ${lightsAndSocketsPower.lights.count} unid.)`,
+          ],
+          [
+            'Potencia Enchufes (Estimada) (W)',
+            `${lightsAndSocketsPower.sockets.watts} W (${lightsAndSocketsPower.sockets.kw} kW · ${lightsAndSocketsPower.sockets.count} unid.)`,
+          ],
+        ]
+      : []),
     ['Total Cableado (m)', totalCableMeters],
     [],
     ['1. RESUMEN DE EQUIPOS INSTALADOS (AGRUPADOS POR COMPONENTE GENÉRICO Y MARCA)'],
@@ -153,6 +183,42 @@ export const buildInventorySummaryCsvRows = (params: {
         item.totalMeters,
       ])
     );
+
+    const csvCableModMap = new Map<
+      string,
+      { cableName: string; moduleId: string; horizontalMeters: number; dropMeters: number; totalMeters: number }
+    >();
+    conduits.forEach((c) => {
+      const modId = getConduitModuleId(c) || 'Sin Módulo';
+      const cableName = String(c.cableSpec || '').trim().replace(/\s+/g, ' ') || 'Sin Especificar';
+      const k = `${cableName.toLowerCase()}__${modId}`;
+      const m = calculateConduitMetrics(c);
+      if (!csvCableModMap.has(k)) {
+        csvCableModMap.set(k, {
+          cableName,
+          moduleId: modId,
+          horizontalMeters: 0,
+          dropMeters: 0,
+          totalMeters: 0,
+        });
+      }
+      const b = csvCableModMap.get(k)!;
+      b.horizontalMeters = Number((b.horizontalMeters + (Number(m.horizontalMeters) || 0)).toFixed(1));
+      b.dropMeters = Number((b.dropMeters + (Number(m.dropMeters) || 0)).toFixed(1));
+      b.totalMeters = Number((b.totalMeters + (Number(m.totalMeters) || 0)).toFixed(1));
+    });
+    rows.push(
+      [],
+      ['TOTAL DE CABLE ELÉCTRICO POR CABLE Y MÓDULO'],
+      ['Conductor / Cable', 'Módulo', 'Tramo Pasillo (m)', 'Bajada/Holgura (m)', 'Total Cable (m)'],
+      ...Array.from(csvCableModMap.values()).map((it) => [
+        it.cableName,
+        it.moduleId,
+        it.horizontalMeters,
+        it.dropMeters,
+        it.totalMeters,
+      ])
+    );
   }
 
   return rows;
@@ -210,7 +276,8 @@ export const generateSvgStringForExport = (
   svgEl: SVGSVGElement | null,
   moduleBoundsMap: Record<string, ModuleBounds>,
   annotations: AnnotationItem[],
-  removeGrid = true
+  removeGrid = true,
+  objects: PlanObject[] = []
 ): string | null => {
   if (!svgEl) return null;
 
@@ -236,6 +303,21 @@ export const generateSvgStringForExport = (
     minY = Math.min(minY, annMinY - 30);
     maxX = Math.max(maxX, annMaxX + 30);
     maxY = Math.max(maxY, annMaxY + 30);
+  }
+
+  if (objects.length > 0) {
+    objects.forEach((o) => {
+      minX = Math.min(minX, Number(o.x || 0) - 65);
+      minY = Math.min(minY, Number(o.y || 0) - 55);
+      maxX = Math.max(maxX, Number(o.x || 0) + 65);
+      maxY = Math.max(maxY, Number(o.y || 0) + 65);
+      if (o.leaderTarget) {
+        minX = Math.min(minX, Number(o.leaderTarget.x || 0) - 35);
+        minY = Math.min(minY, Number(o.leaderTarget.y || 0) - 35);
+        maxX = Math.max(maxX, Number(o.leaderTarget.x || 0) + 35);
+        maxY = Math.max(maxY, Number(o.leaderTarget.y || 0) + 35);
+      }
+    });
   }
 
   const exportWidth = Math.max(800, Math.round(maxX - minX));
@@ -291,6 +373,7 @@ export const buildTechnicalSheetPreviewHtml = (params: {
   safeModules: ModuleConfig[];
   moduleBoundsMap: Record<string, ModuleBounds>;
   safeSummary: EquipmentSummaryEntry[];
+  lightsAndSocketsPower?: LightsAndSocketsPowerSummary;
   phaseConfigs: Record<string, PhaseConfigEntry>;
   calculateConduitMetrics: (c: Conduit) => ConduitMetrics;
   resolveConduitModuleId: (c: Conduit, cagesList: Cage[], modsList: ModuleConfig[]) => string;
@@ -307,6 +390,7 @@ export const buildTechnicalSheetPreviewHtml = (params: {
     safeModules,
     moduleBoundsMap,
     safeSummary,
+    lightsAndSocketsPower: lightsAndSocketsPowerParam,
     phaseConfigs,
     calculateConduitMetrics,
     resolveConduitModuleId,
@@ -330,10 +414,18 @@ export const buildTechnicalSheetPreviewHtml = (params: {
     maxY = Math.max(maxY, ...safeAnnotations.map((a) => a.y + (a.height || 60) + 30));
   }
   if (safeObjects.length > 0) {
-    minX = Math.min(minX, ...safeObjects.map((o) => Number(o.x || 0) - 65));
-    minY = Math.min(minY, ...safeObjects.map((o) => Number(o.y || 0) - 55));
-    maxX = Math.max(maxX, ...safeObjects.map((o) => Number(o.x || 0) + 65));
-    maxY = Math.max(maxY, ...safeObjects.map((o) => Number(o.y || 0) + 65));
+    safeObjects.forEach((o) => {
+      minX = Math.min(minX, Number(o.x || 0) - 65);
+      minY = Math.min(minY, Number(o.y || 0) - 55);
+      maxX = Math.max(maxX, Number(o.x || 0) + 65);
+      maxY = Math.max(maxY, Number(o.y || 0) + 65);
+      if (o.leaderTarget) {
+        minX = Math.min(minX, Number(o.leaderTarget.x || 0) - 35);
+        minY = Math.min(minY, Number(o.leaderTarget.y || 0) - 35);
+        maxX = Math.max(maxX, Number(o.leaderTarget.x || 0) + 35);
+        maxY = Math.max(maxY, Number(o.leaderTarget.y || 0) + 35);
+      }
+    });
   }
   safeConduits.forEach((c) => {
     (c.points || []).forEach((pt) => {
@@ -357,8 +449,12 @@ export const buildTechnicalSheetPreviewHtml = (params: {
 
   const svgString = new XMLSerializer().serializeToString(clonedSvg);
 
+  const computedSuppliedWatts = safeObjects.reduce(
+    (acc, o) => (o.type === 'tablero' ? acc + (Number(o.power) || Number(o.watts) || 0) : acc),
+    0
+  );
   const computedTotalWatts = safeObjects.reduce(
-    (acc, o) => acc + (Number(o.power) || Number(o.watts) || 0),
+    (acc, o) => (o.type === 'tablero' ? acc : acc + (Number(o.power) || Number(o.watts) || 0)),
     0
   );
   const computedGrandTotalMeters = Number(
@@ -366,6 +462,9 @@ export const buildTechnicalSheetPreviewHtml = (params: {
       .reduce((acc, c) => acc + (Number(calculateConduitMetrics(c)?.totalMeters) || 0), 0)
       .toFixed(1)
   );
+  const resolvedLightsSockets =
+    lightsAndSocketsPowerParam ||
+    buildLightsAndSocketsPowerSummary(safeObjects, safeCages, safeModules, moduleBoundsMap);
 
   const installedSystemsSet = new Set<string>();
   safeObjects.forEach((o) => {
@@ -444,11 +543,18 @@ export const buildTechnicalSheetPreviewHtml = (params: {
                   const rot = Number(tb.rotation) || 0;
                   const col = escapePdfHtml(tb.effectiveColor || '#ef4444');
                   const sCol = escapePdfHtml(tb.statusColor || '#10b981');
+                  const innerIconSvg =
+                    tb.symbolType === 'enchufe_220v'
+                      ? `<rect x="-8" y="-8" width="16" height="16" rx="4" fill="${col}" />
+                         <circle cx="-3.5" cy="-1.5" r="1.6" fill="#ffffff" />
+                         <circle cx="3.5" cy="-1.5" r="1.6" fill="#ffffff" />
+                         <rect x="-1.2" y="2.5" width="2.4" height="3.2" rx="0.6" fill="#fde047" />`
+                      : `<rect x="-7" y="-8" width="14" height="16" rx="2" fill="${col}" />
+                         <polygon points="1,-5 -3,1 0,1 -1,5 4,-1 1,-1" fill="#ffffff" />`;
                   const svgIcon = `<svg viewBox="-21 -21 42 42" width="22" height="22" style="flex-shrink:0;display:block;" aria-hidden="true">
                     <g transform="scale(${sx}, ${sy}) rotate(${rot})">
                       <circle r="17" fill="#ffffff" stroke="${col}" stroke-width="2.6" />
-                      <rect x="-7" y="-8" width="14" height="16" rx="2" fill="${col}" />
-                      <polygon points="1,-5 -3,1 0,1 -1,5 4,-1 1,-1" fill="#ffffff" />
+                      ${innerIconSvg}
                     </g>
                     <circle cx="13" cy="-13" r="4.8" fill="${sCol}" stroke="#ffffff" stroke-width="1.6" />
                   </svg>`;
@@ -547,38 +653,47 @@ export const buildTechnicalSheetPreviewHtml = (params: {
     {
       cableName: string;
       modules: Set<string>;
+      byModule: Map<string, { horizontalMeters: number; dropMeters: number; totalMeters: number }>;
       horizontalMeters: number;
       dropMeters: number;
       totalMeters: number;
     }
   >();
   safeConduits.forEach((c) => {
-    const conduitModId = resolveConduitModuleId(c, safeCages, safeModules);
+    const conduitModId = resolveConduitModuleId(c, safeCages, safeModules) || 'Sin Módulo';
     const cableName =
       String(c.cableSpec || '')
         .trim()
         .replace(/\s+/g, ' ') || 'Sin Especificar';
     const cableKey = cableName.toLowerCase();
     const metrics = calculateConduitMetrics(c);
+    const h = Number(metrics?.horizontalMeters) || 0;
+    const d = Number(metrics?.dropMeters) || 0;
+    const t = Number(metrics?.totalMeters) || 0;
 
     if (!conductorTotalsMap.has(cableKey)) {
       conductorTotalsMap.set(cableKey, {
         cableName,
         modules: new Set(),
+        byModule: new Map(),
         horizontalMeters: 0,
         dropMeters: 0,
         totalMeters: 0,
       });
     }
     const entry = conductorTotalsMap.get(cableKey)!;
-    if (conduitModId) entry.modules.add(conduitModId);
-    entry.horizontalMeters = Number(
-      (entry.horizontalMeters + (Number(metrics?.horizontalMeters) || 0)).toFixed(1)
-    );
-    entry.dropMeters = Number((entry.dropMeters + (Number(metrics?.dropMeters) || 0)).toFixed(1));
-    entry.totalMeters = Number(
-      (entry.totalMeters + (Number(metrics?.totalMeters) || 0)).toFixed(1)
-    );
+    entry.modules.add(conduitModId);
+    entry.horizontalMeters = Number((entry.horizontalMeters + h).toFixed(1));
+    entry.dropMeters = Number((entry.dropMeters + d).toFixed(1));
+    entry.totalMeters = Number((entry.totalMeters + t).toFixed(1));
+
+    if (!entry.byModule.has(conduitModId)) {
+      entry.byModule.set(conduitModId, { horizontalMeters: 0, dropMeters: 0, totalMeters: 0 });
+    }
+    const modEntry = entry.byModule.get(conduitModId)!;
+    modEntry.horizontalMeters = Number((modEntry.horizontalMeters + h).toFixed(1));
+    modEntry.dropMeters = Number((modEntry.dropMeters + d).toFixed(1));
+    modEntry.totalMeters = Number((modEntry.totalMeters + t).toFixed(1));
   });
 
   const conductorTotalsList = Array.from(conductorTotalsMap.values());
@@ -592,24 +707,43 @@ export const buildTechnicalSheetPreviewHtml = (params: {
     conductorTotalsList.reduce((acc, item) => acc + item.totalMeters, 0).toFixed(1)
   );
 
+  const sortModIds = (a: string, b: string) => {
+    const orderA = moduleOrderMap.has(a) ? moduleOrderMap.get(a)! : 999;
+    const orderB = moduleOrderMap.has(b) ? moduleOrderMap.get(b)! : 999;
+    if (orderA !== orderB) return orderA - orderB;
+    return String(a).localeCompare(String(b));
+  };
+
   const conductorTotalsRowsHtml = conductorTotalsList
     .map((item) => {
-      const modsLabel = Array.from(item.modules)
-        .sort((a, b) => {
-          const orderA = moduleOrderMap.has(a) ? moduleOrderMap.get(a)! : 999;
-          const orderB = moduleOrderMap.has(b) ? moduleOrderMap.get(b)! : 999;
-          if (orderA !== orderB) return orderA - orderB;
-          return String(a).localeCompare(String(b));
-        })
-        .join(', ');
-      return `
+      const sortedMods = Array.from(item.modules).sort(sortModIds);
+      const perModuleRows = sortedMods
+        .map((modId) => {
+          const modMetrics = item.byModule.get(modId)!;
+          return `
       <tr>
         <td style="font-weight:700;">${escapePdfHtml(item.cableName)}</td>
-        <td>${escapePdfHtml(modsLabel || '-')}</td>
-        <td style="text-align:right;">${item.horizontalMeters} m</td>
-        <td style="text-align:right;">${item.dropMeters} m</td>
-        <td style="text-align:right; font-weight:800;">${item.totalMeters} m</td>
+        <td style="font-weight:700;color:#0369a1;">${escapePdfHtml(modId)}</td>
+        <td style="text-align:right;">${modMetrics.horizontalMeters} m</td>
+        <td style="text-align:right;">${modMetrics.dropMeters} m</td>
+        <td style="text-align:right; font-weight:800;">${modMetrics.totalMeters} m</td>
       </tr>`;
+        })
+        .join('');
+
+      const subtotalRow =
+        sortedMods.length > 1
+          ? `
+      <tr style="background:#f8fafc;">
+        <td style="font-weight:800;color:#1e293b;">Subtotal ${escapePdfHtml(item.cableName)}</td>
+        <td style="font-weight:700;color:#475569;">${escapePdfHtml(sortedMods.join(', '))}</td>
+        <td style="text-align:right;font-weight:700;">${item.horizontalMeters} m</td>
+        <td style="text-align:right;font-weight:700;">${item.dropMeters} m</td>
+        <td style="text-align:right;font-weight:800;color:#0f172a;">${item.totalMeters} m</td>
+      </tr>`
+          : '';
+
+      return `${perModuleRows}${subtotalRow}`;
     })
     .join('');
 
@@ -740,10 +874,15 @@ export const buildTechnicalSheetPreviewHtml = (params: {
         .title-block td { border: 1.5px solid #0f172a; padding: 5px 8px; }
         .tb-label { font-size: 8.5px; font-weight: 800; text-transform: uppercase; color: #475569; display: block; }
         .tb-val { font-size: 11.5px; font-weight: 700; color: #0f172a; }
-        .kpis { display: grid; grid-template-columns: 1fr 2fr 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+        .kpis { display: grid; grid-template-columns: 1fr 1.8fr 1fr 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+        .kpis-power { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
         .kpi { border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 10px; background: #f1f5f9; }
+        .kpi-lights { background: #fffbeb; border-color: #fcd34d; }
+        .kpi-sockets { background: #f0f9ff; border-color: #7dd3fc; }
         .kpi-label { font-size: 9px; text-transform: uppercase; color: #64748b; font-weight: 700; margin-bottom: 3px; }
         .kpi-val { font-size: 13px; font-weight: 800; color: #0f172a; }
+        .kpi-sub { font-size: 10px; font-weight: 600; color: #475569; margin-left: 6px; }
+        .kpi-mods { font-size: 9.5px; font-weight: 600; color: #475569; margin-top: 2px; }
         .checklist-wrap { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
         table.inv { width: 100%; border-collapse: collapse; font-size: 10.5px; margin-bottom: 12px; }
         table.inv th, table.inv td { border: 1px solid #cbd5e1; padding: 5px 7px; text-align: left; }
@@ -771,10 +910,14 @@ export const buildTechnicalSheetPreviewHtml = (params: {
           color: #92400e;
           margin-bottom: 2px;
         }
-        .footer-bottom { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 14px; border-top: 1.5px solid #cbd5e1; padding-top: 10px; }
-        .company-footer { font-size: 13px; font-weight: 800; color: #0f172a; letter-spacing: 0.3px; }
-        .sign-box { width: 250px; text-align: center; border-top: 1px solid #334155; padding-top: 5px; font-size: 10.5px; }
-        .sign-img { max-height: 46px; margin: 0 auto 4px auto; display: block; }
+        .note-box-body {
+          white-space: pre-wrap;
+          word-break: break-word;
+        }
+        .footer-bottom { margin-top: 18px; border-top: 1.5px solid #cbd5e1; padding-top: 48px; display: flex; flex-direction: column; align-items: flex-end; gap: 18px; }
+        .company-footer { width: 100%; text-align: center; font-size: 13px; font-weight: 800; color: #0f172a; letter-spacing: 0.4px; margin-top: 6px; }
+        .sign-box { width: 250px; text-align: center; border-top: 1px solid #334155; padding-top: 6px; font-size: 10.5px; }
+        .sign-img { max-height: 46px; margin: -42px auto 4px auto; display: block; }
         @media print {
           body { background: #ffffff; margin: 0; }
           .preview-toolbar { display: none !important; }
@@ -820,7 +963,6 @@ export const buildTechnicalSheetPreviewHtml = (params: {
           <div class="header-title-wrap">
             <div class="header-eyebrow">Lámina Técnica de Infraestructura Eléctrica</div>
             <div class="header-main-title">Distribución de Equipos</div>
-            <div class="header-subtitle">${escapePdfHtml(companyInfo.centerName || companyInfo.companyName || 'SERVICIOS BEQA SPA')}</div>
           </div>
           <div class="header-meta">
             <div class="meta-row"><span class="meta-lbl">Código</span><span class="meta-val">${escapePdfHtml(companyInfo.code || 'SIEP-2026-01')}</span></div>
@@ -848,8 +990,38 @@ export const buildTechnicalSheetPreviewHtml = (params: {
             <div class="kpi-label">Checklist Sistemas Instalados</div>
             <div class="checklist-wrap">${checklistItemsHtml}</div>
           </div>
+          <div class="kpi"><div class="kpi-label">Potencia Suministrada</div><div class="kpi-val">${(computedSuppliedWatts / 1000).toFixed(2)} kW</div></div>
           <div class="kpi"><div class="kpi-label">Potencia Total</div><div class="kpi-val">${(computedTotalWatts / 1000).toFixed(2)} kW</div></div>
           <div class="kpi"><div class="kpi-label">Cable Canalizado</div><div class="kpi-val">${computedGrandTotalMeters} m</div></div>
+        </div>
+
+        <div class="kpis-power">
+          <div class="kpi kpi-lights">
+            <div class="kpi-label" style="color:#92400e;">Potencia Luces (Proyectores)</div>
+            <div class="kpi-val">${resolvedLightsSockets.lights.kw} kW<span class="kpi-sub">(${resolvedLightsSockets.lights.watts} W · ${resolvedLightsSockets.lights.count} unid.)</span></div>
+            ${
+              resolvedLightsSockets.lights.byModule.length > 1
+                ? `<div class="kpi-mods">${escapePdfHtml(
+                    resolvedLightsSockets.lights.byModule
+                      .map((m) => `${m.moduleId}: ${m.kw} kW (${m.count})`)
+                      .join(' · ')
+                  )}</div>`
+                : ''
+            }
+          </div>
+          <div class="kpi kpi-sockets">
+            <div class="kpi-label" style="color:#075985;">Potencia Enchufes (Estimada)</div>
+            <div class="kpi-val">${resolvedLightsSockets.sockets.kw} kW<span class="kpi-sub">(${resolvedLightsSockets.sockets.watts} W · ${resolvedLightsSockets.sockets.count} unid.)</span></div>
+            ${
+              resolvedLightsSockets.sockets.byModule.length > 1
+                ? `<div class="kpi-mods">${escapePdfHtml(
+                    resolvedLightsSockets.sockets.byModule
+                      .map((m) => `${m.moduleId}: ${m.kw} kW (${m.count})`)
+                      .join(' · ')
+                  )}</div>`
+                : ''
+            }
+          </div>
         </div>
 
         ${
@@ -889,12 +1061,12 @@ export const buildTechnicalSheetPreviewHtml = (params: {
                 </thead>
                 <tbody>${conduitRowsHtml}</tbody>
               </table>
-              <div class="section-subtitle">Total de Cable Eléctrico Utilizado en el Proyecto (Todos los Módulos)</div>
+              <div class="section-subtitle">Total de Cable Eléctrico Utilizado en el Proyecto (Por Cable y Módulo)</div>
               <table class="inv">
                 <thead>
                   <tr>
                     <th>Conductor / Cable</th>
-                    <th>Módulos</th>
+                    <th>Módulo(s)</th>
                     <th style="text-align:right;">Tramo Pasillo</th>
                     <th style="text-align:right;">Holgura<sup>1</sup></th>
                     <th style="text-align:right;">Total Cable Utilizado</th>
@@ -918,18 +1090,18 @@ export const buildTechnicalSheetPreviewHtml = (params: {
           String(companyInfo.technicalNote || '').trim()
             ? `<div class="note-box">
                 <div class="note-box-title">Nota Técnica</div>
-                <div>${escapePdfHtml(String(companyInfo.technicalNote).trim())}</div>
+                <div class="note-box-body">${escapePdfHtml(String(companyInfo.technicalNote).replace(/\r\n/g, '\n').trim())}</div>
               </div>`
             : ''
         }
 
         <div class="footer-bottom">
-          <div class="company-footer">${escapePdfHtml(companyInfo.companyName || 'SERVICIOS BEQA SPA')}</div>
           <div class="sign-box">
             ${companyInfo.signatureDataUrl ? `<img src="${companyInfo.signatureDataUrl}" class="sign-img" />` : ''}
             <strong>${escapePdfHtml(companyInfo.responsibleName || 'Responsable Técnico')}</strong><br/>
             <span>${escapePdfHtml(companyInfo.responsibleRole || '')}</span>
           </div>
+          <div class="company-footer">${escapePdfHtml(companyInfo.companyName || 'SERVICIOS BEQA SPA')}</div>
         </div>
       </div>
     </body>

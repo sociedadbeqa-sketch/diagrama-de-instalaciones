@@ -18,7 +18,9 @@ import type {
   CompanyInfo,
   Conduit,
   ConduitMetrics,
+  ConductorTotalEntry,
   EquipmentSummaryEntry,
+  LightsAndSocketsPowerSummary,
   ModuleBounds,
   ModuleCableSummary,
   ModuleConfig,
@@ -40,10 +42,10 @@ export const buildGoogleMapsLink = (coordsText?: string, customUrl = ''): string
 export const getModuleHeaderDimensions = (mod: ModuleConfig): { width: number; height: number } => {
   const titleText = mod?.name || '';
   const subtitleText = mod?.subtitle || '';
-  const estTitleWidth = titleText.length * 8.6 + 34;
-  const estSubtitleWidth = subtitleText.length * 6.0 + 34;
-  const width = Math.max(190, Math.ceil(Math.max(estTitleWidth, estSubtitleWidth)));
-  const height = subtitleText.trim() ? 44 : 32;
+  const estTitleWidth = titleText.length * 12.2 + 36;
+  const estSubtitleWidth = subtitleText.length * 11.4 + 36;
+  const width = Math.max(240, Math.ceil(Math.max(estTitleWidth, estSubtitleWidth)));
+  const height = subtitleText.trim() ? 58 : 38;
   return { width, height };
 };
 
@@ -391,13 +393,17 @@ export const resolveAllObjectModuleCodes = (
     { moduleId: string; boxDist: number; anchorRadius: number; ambiguous: boolean }
   >();
   objsList.forEach((o) => {
-    directMap.set(o.id, getDirectCageModuleMatch(o.x, o.y, cagesList, modsList, boundsMap));
+    const refX = o.leaderTarget?.x ?? o.x;
+    const refY = o.leaderTarget?.y ?? o.y;
+    directMap.set(o.id, getDirectCageModuleMatch(refX, refY, cagesList, modsList, boundsMap));
   });
 
   const finalMap = new Map<string, string>();
   objsList.forEach((o) => {
     const direct = directMap.get(o.id);
     if (!direct) return;
+    const oRefX = o.leaderTarget?.x ?? o.x ?? 0;
+    const oRefY = o.leaderTarget?.y ?? o.y ?? 0;
 
     if (direct.boxDist > direct.anchorRadius || direct.ambiguous) {
       const scores = new Map<string, number>();
@@ -412,7 +418,9 @@ export const resolveAllObjectModuleCodes = (
           return;
         }
 
-        const dist = Math.hypot((o.x || 0) - (other.x || 0), (o.y || 0) - (other.y || 0));
+        const otherRefX = other.leaderTarget?.x ?? other.x ?? 0;
+        const otherRefY = other.leaderTarget?.y ?? other.y ?? 0;
+        const dist = Math.hypot(oRefX - otherRefX, oRefY - otherRefY);
         if (dist > 130) return;
 
         const weight = (otherDirect.boxDist <= otherDirect.anchorRadius ? 3 : 1) / (dist + 16);
@@ -765,6 +773,105 @@ export const buildCableSummaryByModule = (
   }));
 };
 
+export const buildConductorTotalsSummary = (
+  conduits: Conduit[],
+  modules: ModuleConfig[],
+  calculateMetricsFn: (c: Conduit) => ConduitMetrics,
+  resolveModuleIdFn: (c: Conduit) => string
+): {
+  items: ConductorTotalEntry[];
+  projectHorizontalTotal: number;
+  projectDropTotal: number;
+  projectGrandTotal: number;
+} => {
+  const moduleOrderMap = new Map(modules.map((m, idx) => [m.id, idx]));
+  const sortModuleIds = (a: string, b: string) => {
+    const orderA = moduleOrderMap.has(a) ? moduleOrderMap.get(a)! : 999;
+    const orderB = moduleOrderMap.has(b) ? moduleOrderMap.get(b)! : 999;
+    if (orderA !== orderB) return orderA - orderB;
+    return String(a).localeCompare(String(b));
+  };
+
+  const map = new Map<
+    string,
+    {
+      cableName: string;
+      byModuleMap: Map<string, { horizontalMeters: number; dropMeters: number; totalMeters: number }>;
+      horizontalMeters: number;
+      dropMeters: number;
+      totalMeters: number;
+    }
+  >();
+
+  (conduits || []).forEach((c) => {
+    const modId = resolveModuleIdFn(c) || 'Sin Módulo';
+    const cableName =
+      String(c.cableSpec || '')
+        .trim()
+        .replace(/\s+/g, ' ') || 'Sin Especificar';
+    const cableKey = cableName.toLowerCase();
+    const m = calculateMetricsFn(c);
+    const h = Number(m?.horizontalMeters) || 0;
+    const d = Number(m?.dropMeters) || 0;
+    const t = Number(m?.totalMeters) || 0;
+
+    if (!map.has(cableKey)) {
+      map.set(cableKey, {
+        cableName,
+        byModuleMap: new Map(),
+        horizontalMeters: 0,
+        dropMeters: 0,
+        totalMeters: 0,
+      });
+    }
+    const entry = map.get(cableKey)!;
+    entry.horizontalMeters = Number((entry.horizontalMeters + h).toFixed(1));
+    entry.dropMeters = Number((entry.dropMeters + d).toFixed(1));
+    entry.totalMeters = Number((entry.totalMeters + t).toFixed(1));
+
+    if (!entry.byModuleMap.has(modId)) {
+      entry.byModuleMap.set(modId, { horizontalMeters: 0, dropMeters: 0, totalMeters: 0 });
+    }
+    const modBucket = entry.byModuleMap.get(modId)!;
+    modBucket.horizontalMeters = Number((modBucket.horizontalMeters + h).toFixed(1));
+    modBucket.dropMeters = Number((modBucket.dropMeters + d).toFixed(1));
+    modBucket.totalMeters = Number((modBucket.totalMeters + t).toFixed(1));
+  });
+
+  const items: ConductorTotalEntry[] = Array.from(map.values()).map((entry) => {
+    const sortedMods = Array.from(entry.byModuleMap.keys()).sort(sortModuleIds);
+    return {
+      cableName: entry.cableName,
+      modules: sortedMods,
+      byModule: sortedMods.map((modId) => {
+        const b = entry.byModuleMap.get(modId)!;
+        return {
+          moduleId: modId,
+          horizontalMeters: b.horizontalMeters,
+          dropMeters: b.dropMeters,
+          totalMeters: b.totalMeters,
+        };
+      }),
+      horizontalMeters: entry.horizontalMeters,
+      dropMeters: entry.dropMeters,
+      totalMeters: entry.totalMeters,
+    };
+  });
+
+  const projectHorizontalTotal = Number(
+    items.reduce((acc, it) => acc + it.horizontalMeters, 0).toFixed(1)
+  );
+  const projectDropTotal = Number(items.reduce((acc, it) => acc + it.dropMeters, 0).toFixed(1));
+  const projectGrandTotal = Number(items.reduce((acc, it) => acc + it.totalMeters, 0).toFixed(1));
+
+  return {
+    items,
+    projectHorizontalTotal,
+    projectDropTotal,
+    projectGrandTotal,
+  };
+};
+
 export const computeWalkwayLines = (
   moduleBoundsMap: Record<string, ModuleBounds>
 ): { xs: number[]; ys: number[] } => {
@@ -844,7 +951,13 @@ export const buildEquipmentSummary = (
     const noteKey = noteText.toLowerCase();
     const currentModId =
       modLookupMap?.get(o.id) ||
-      getDirectCageModuleMatch(o.x, o.y, cages, modules, moduleBoundsMap).moduleId;
+      getDirectCageModuleMatch(
+        o.leaderTarget?.x ?? o.x,
+        o.leaderTarget?.y ?? o.y,
+        cages,
+        modules,
+        moduleBoundsMap
+      ).moduleId;
     const key = `${genericName}__${brand}__${specKey}__${noteKey}__${currentModId}__${o.phase}__${Number(o.power) || 0}`;
 
     const rawPhase = String(o.phase || '').trim();
@@ -875,21 +988,42 @@ export const buildEquipmentSummary = (
     entry.count += 1;
     entry.totalPower += Number(o.power) || 0;
     entry.tags.push(o.tag);
-    if (o.type === 'tablero') {
+    if (o.type === 'tablero' || o.type === 'enchufe_220v') {
       const phaseColor = phaseConfigs[o.phase]?.color || '#0284c7';
       const effectiveColor =
         o.customColor && String(o.customColor).trim()
           ? String(o.customColor).trim()
           : phaseColor;
       const statusColor = STATUS_CONFIG[o.status]?.color || '#10b981';
-      entry.tableroItems.push({
-        tag: String(o.tag || '').trim(),
+      const cleanTag = String(o.tag || '').trim();
+      const itemEntry = {
+        tag: cleanTag,
+        symbolType: o.type as 'tablero' | 'enchufe_220v',
         effectiveColor,
         statusColor,
         rotation: Number(o.rotation) || 0,
         flipX: Boolean(o.flipX),
         flipY: Boolean(o.flipY),
-      });
+      };
+      if (o.type === 'tablero') {
+        entry.tableroItems.push(itemEntry);
+      } else {
+        const hasValidTag =
+          cleanTag !== '' && cleanTag !== '-' && cleanTag.toLowerCase() !== 'sin tag';
+        const existingIdx = entry.tableroItems.findIndex(
+          (item) => item.symbolType === 'enchufe_220v'
+        );
+        if (existingIdx === -1) {
+          entry.tableroItems.push(itemEntry);
+        } else if (
+          hasValidTag &&
+          (!entry.tableroItems[existingIdx].tag ||
+            entry.tableroItems[existingIdx].tag === '-' ||
+            entry.tableroItems[existingIdx].tag.toLowerCase() === 'sin tag')
+        ) {
+          entry.tableroItems[existingIdx] = itemEntry;
+        }
+      }
     }
     if (currentModId) entry.modules.add(currentModId);
     const locText = String(o.locationLabel || '')
@@ -921,3 +1055,89 @@ export const buildEquipmentSummary = (
     };
   });
 };
+
+// ============================================================================
+// CÁLCULO DE POTENCIA DE LUCES (PROYECTORES) Y ENCHUFES
+// ============================================================================
+export const isProjectorLightObject = (obj: PlanObject): boolean => {
+  if (!obj) return false;
+  if (obj.type === 'proyector_led') return true;
+  if (obj.type === 'luminaria') {
+    const text = `${obj.genericName || ''} ${obj.spec || ''}`.toLowerCase();
+    return text.includes('proyector');
+  }
+  return false;
+};
+
+export const isSocketObject = (obj: PlanObject): boolean => {
+  if (!obj) return false;
+  return obj.type === 'enchufe_220v';
+};
+
+export const buildLightsAndSocketsPowerSummary = (
+  objects: PlanObject[],
+  cages: Cage[],
+  modules: ModuleConfig[],
+  moduleBoundsMap: Record<string, ModuleBounds> = {},
+  objectModuleMap?: Map<string, string>
+): LightsAndSocketsPowerSummary => {
+  const moduleOrderMap = new Map((modules || []).map((m, idx) => [m.id, idx]));
+  const sortModuleIds = (a: string, b: string) => {
+    const orderA = moduleOrderMap.has(a) ? moduleOrderMap.get(a)! : 999;
+    const orderB = moduleOrderMap.has(b) ? moduleOrderMap.get(b)! : 999;
+    if (orderA !== orderB) return orderA - orderB;
+    return String(a).localeCompare(String(b));
+  };
+
+  const buildCategory = (predicate: (o: PlanObject) => boolean) => {
+    const modMap = new Map<string, { count: number; watts: number }>();
+    let totalCount = 0;
+    let totalWatts = 0;
+
+    (objects || []).forEach((o) => {
+      if (!predicate(o)) return;
+      const w = Number(o.power) || Number(o.watts) || 0;
+      const modId =
+        objectModuleMap?.get(o.id) ||
+        getDirectCageModuleMatch(
+          o.leaderTarget?.x ?? o.x,
+          o.leaderTarget?.y ?? o.y,
+          cages,
+          modules,
+          moduleBoundsMap
+        ).moduleId ||
+        'Sin Módulo';
+
+      totalCount += 1;
+      totalWatts += w;
+
+      const prev = modMap.get(modId) || { count: 0, watts: 0 };
+      prev.count += 1;
+      prev.watts += w;
+      modMap.set(modId, prev);
+    });
+
+    const sortedModIds = Array.from(modMap.keys()).sort(sortModuleIds);
+    return {
+      count: totalCount,
+      watts: Math.round(totalWatts),
+      kw: (totalWatts / 1000).toFixed(2),
+      byModule: sortedModIds.map((modId) => {
+        const b = modMap.get(modId)!;
+        return {
+          moduleId: modId,
+          count: b.count,
+          watts: Math.round(b.watts),
+          kw: (b.watts / 1000).toFixed(2),
+        };
+      }),
+    };
+  };
+
+  return {
+    lights: buildCategory(isProjectorLightObject),
+    sockets: buildCategory(isSocketObject),
+  };
+};
+
+
